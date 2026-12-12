@@ -4,3 +4,5 @@ logs/
 *.log
 doubao-cookie.txt
 assets/*.exe
+assets/doubao-acp-shim
+assets/doubao-acp-shim-*

@@ -1,6 +1,6 @@
 # doubao-acp-shim
 
-A ~250 KB native wrapper (MinGW-w64 gcc, C, Win32 only) between Orca's ACP client and `doubao.exe acp serve`.
+A small native wrapper (C, one source file) between Orca's ACP client and `doubao acp serve`. Windows builds with MinGW-w64 gcc against Win32; macOS builds with clang against pthread/POSIX.
 
 ## Why it exists
 
@@ -13,7 +13,7 @@ The Doubao CLI speaks ACP v1, but two details disagree with what Orca's structur
 
 The shim:
 
-- spawns `doubao.exe acp serve` with inherited stdin/stdout closed, and creates its own pipes for Orca;
+- spawns `doubao acp serve` with inherited stdin/stdout closed, and creates its own pipes for Orca;
 - when Orca asks for `configId: "mode"`, replies itself with a valid `set_config_option` result and separately sends `session/set_mode` to Doubao under an internal id whose reply it swallows;
 - injects a `mode` entry into `configOptions` on `session/new` and on updates, adds `auto` to `availableModes`, and rewrites `currentModeId` / `current_mode_update` to `auto`;
   Orca's Kimi adapter maps `full-access` to ACP `auto`, so this keeps the advertised mode and the launch mode aligned;
@@ -25,15 +25,22 @@ The shim:
 ## Build
 
 ```powershell
+# Windows (MinGW-w64)
 gcc -O2 -o ..\assets\doubao-acp-shim.exe shim.c -lntdll
 ```
 
-The binary is committed so users do not need a compiler; `shim.c` is committed so the binary can be audited and rebuilt.
+```bash
+# macOS
+xcrun clang -O2 -pthread -o ../assets/doubao-acp-shim shim.c
+```
+
+The built binary is git-ignored; `shim.c` is committed so the binary can be audited and rebuilt. The plugin uses a local asset when present, otherwise it downloads the pinned Windows release or compiles the source on macOS.
 
 ## Notes
 
-- Windows only: it uses `CreateProcess`, `CreatePipe` and `PeekNamedPipe`.
-- `argv[0]` is the shim itself; it resolves `doubao.exe` from `%LOCALAPPDATA%\doubao_cli\app\current\doubao.exe`.
+- `shim.c` has one `#if defined(_WIN32) ... #else ... #endif` platform layer: Win32 `CreateProcessW` / named pipes / `CRITICAL_SECTION` / `Interlocked*` on Windows, `posix_spawn` / `pipe` / recursive `pthread_mutex` / `__atomic_*` on macOS. The relay logic is shared.
+- `argv[0]` is the shim itself. It resolves the CLI from `%LOCALAPPDATA%\doubao_cli\app\current\doubao.exe` on Windows, or `~/Library/Application Support/doubao_cli/app/current/doubao` on macOS; `DOUBAO_ACP_CLI_EXE` overrides both for tests.
+- On macOS the shim ignores `SIGPIPE`, so Orca closing its end of the pipe becomes a normal shutdown instead of a signal.
 
 ## Watchdog: a stall becomes a warning, then an error
 
@@ -53,8 +60,8 @@ The shim never lets a request hang silently. It watches the CLI's output and:
 - events are written to `logs/shim.log` as `WATCHDOG ...` lines, which the panel
   turns into the 桥接健康 card (卡顿告警 / 超时中止 / CLI 重启).
 
-Thresholds (ms, defaults `warn=90000`, `abort=240000`, `request=30000`) come from,
-in order: `doubao-acp-watchdog.txt` next to the exe (`warn=120000` style), then
+Thresholds (ms, defaults `warn=180000`, `abort=0`, `request=30000`) come from,
+in order: `doubao-acp-watchdog.txt` next to the shim (`warn=120000` style), then
 the env vars `DOUBAO_ACP_WARN_MS`, `DOUBAO_ACP_ABORT_MS`, `DOUBAO_ACP_REQUEST_MS`.
 Values below 5000 are ignored; if `abort < warn`, `abort` becomes `warn * 2`.
 
@@ -65,4 +72,4 @@ Values below 5000 are ignored; if `abort < warn`, `abort` becomes `warn * 2`.
 
 ### Model list in Orca ("聊天默认" / bot model picker)
 
-Orca only lists an ACP agent's models through a throwaway session it deletes afterwards; if `initialize` does not advertise `sessionCapabilities.delete`, it logs "kimi cannot delete a session, so it lists its models only in chats" and the picker falls back to the single configured model id. Doubao has no `session/delete`, so the shim advertises `delete: true` in the initialize reply and answers `session/delete` itself with `{}` (a listing session never ran a prompt, so there is nothing to clean up on the CLI side).
+Orca only lists an ACP agent's models through a throwaway session it deletes afterwards; if `initialize` does not advertise `sessionCapabilities.delete`, it logs "kimi cannot delete a session, so it lists its models only in chats" and the picker falls back to the single configured model id. Doubao has no `session/delete`, so the shim advertises `delete: {}` in the initialize reply and forwards `session/delete` to the CLI; when the unpatched CLI answers `-32601`, the shim replies `{}` itself (a listing session never ran a prompt, so there is nothing to clean up on the CLI side).

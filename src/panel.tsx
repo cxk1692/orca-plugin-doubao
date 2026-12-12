@@ -458,6 +458,12 @@ export default function Panel() {
           <Card title="ACP 桥接">
             <Stack gap="xs">
               <Row justify="between">
+                <Text size="sm">运行平台</Text>
+                <Text muted size="xs">
+                  {s.env.platform === 'darwin' ? 'macOS' : s.env.platform === 'win32' ? 'Windows' : s.env.platform} ({s.env.arch})
+                </Text>
+              </Row>
+              <Row justify="between">
                 <Text size="sm">Shim 二进制</Text>
                 <Badge tone={tone(s.shim.exists)}>{s.shim.exists ? `${Math.round(s.shim.bytes / 1024)} KB` : '缺失'}</Badge>
               </Row>
