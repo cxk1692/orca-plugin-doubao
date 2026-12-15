@@ -10,7 +10,7 @@ export type DoubaoStatus = {
     shimDir: string
   }
   cli: { path: string; exists: boolean }
-  auth: { state: 'ok' | 'failed' | 'unknown'; detail: string }
+  auth: { state: 'ok' | 'failed' | 'unknown'; detail: string; userId: string | null }
   shim: { path: string; exists: boolean; bytes: number; bundled: boolean }
   bridge: {
     dbPath: string
@@ -38,10 +38,20 @@ export type DoubaoStatus = {
 
 export type DoubaoAction = { ok: boolean; steps: string[]; data?: Record<string, unknown> }
 
+export type DoubaoLoginState = {
+  state: 'idle' | 'starting' | 'qr' | 'signed-in' | 'cancelled' | 'expired' | 'failed'
+  message: string
+  qrAsset: string | null
+  startedAt: number | null
+}
+
 export type DoubaoUsage = {
   checkedAt: number
   ok: boolean
+  state: 'success' | 'unavailable' | 'unauthorized' | 'expired' | 'failed' | 'empty'
   error?: string
+  officialUrl: string
+  officialPath: string
   quota: {
     remaining: number
     packageRemaining: number
@@ -78,20 +88,31 @@ export {}
 declare module 'orca' {
   interface PluginRequests {
     /** Full status: CLI, login, shim, the settings override and the log tail. `force` skips the 30 s cache. */
-    'doubao.status': { input?: { force?: boolean }; output: DoubaoStatus }
+    'doubao.status': { input: { force?: boolean }; output: DoubaoStatus }
     /** Copy the bundled shim and point Orca's `agentCmdOverrides.kimi` at it (restart Orca to apply). */
     'doubao.install': { output: DoubaoAction }
     /** Remove `agentCmdOverrides.kimi` so Orca's original Kimi CLI comes back after a restart. */
     'doubao.restore': { output: DoubaoAction }
     /** Read the last lines of shim.log. */
-    'doubao.logs': { input?: { lines?: number }; output: { text: string } }
+    'doubao.logs': { input: { lines?: number }; output: { text: string } }
     /** Doubao subscription quota and recent point spend. */
-    'doubao.usage': { input?: { force?: boolean }; output: DoubaoUsage }
+    'doubao.usage': { input: { force?: boolean }; output: DoubaoUsage }
     /** Write the reasoning effort the shim applies before the next prompt. */
     'doubao.effort.set': { input: { effort: string }; output: DoubaoAction }
+    /** Current official CLI login flow and its temporary QR asset, if any. */
+    'doubao.login.state': { output: DoubaoLoginState }
+    /** Start the official `doubao login --qr=png` flow without logging out an existing account. */
+    'doubao.login.start': { output: DoubaoLoginState }
+    /** Cancel only the login process started by this panel. */
+    'doubao.login.cancel': { output: DoubaoLoginState }
+    /** Cancel an active QR and start a fresh official login flow. */
+    'doubao.login.refresh': { output: DoubaoLoginState }
+    /** After explicit UI confirmation, use official logout then show a fresh login QR. */
+    'doubao.account.switch': { input: { confirmed: true }; output: DoubaoLoginState }
   }
   interface PluginPanelEvents {
     'doubao.changed': DoubaoStatus
     'doubao.usageChanged': DoubaoUsage
+    'doubao.loginChanged': DoubaoLoginState
   }
 }

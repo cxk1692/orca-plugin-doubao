@@ -1,0 +1,120 @@
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing vX.Y.Z tag on the commit to release
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  verify-tag:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.value }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Require a version tag on this exact commit
+        id: version
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: |
+          test "$RELEASE_TAG" = "v$(python -c "import json; print(json.load(open('orca-plugin.json'))['version'])")"
+          test "$(git rev-list -n 1 "$RELEASE_TAG")" = "$GITHUB_SHA"
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            echo "release already exists: $RELEASE_TAG" >&2
+            exit 1
+          fi
+          echo "value=${RELEASE_TAG#v}" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: verify-tag
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            artifact: windows
+            asset: doubao-acp-shim.exe
+          - os: macos-15
+            artifact: macos
+            asset: doubao-acp-shim
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      - name: Install test dependencies
+        run: npm ci
+      - name: Verify macOS architecture
+        if: runner.os == 'macOS'
+        run: test "$(uname -m)" = arm64
+      - name: Install MinGW when unavailable
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: if (-not (Get-Command gcc -ErrorAction SilentlyContinue)) { choco install mingw --no-progress -y }
+      - name: Test before packaging
+        run: python tests/test_shim.py -v
+      - name: Build Windows asset
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          gcc -O2 -Wall -Wextra -Werror -o dist/doubao-acp-shim.exe shim/shim.c -lntdll
+      - name: Build macOS asset
+        if: runner.os == 'macOS'
+        run: |
+          mkdir -p dist
+          xcrun clang -O2 -pthread -Wall -Wextra -Werror -o dist/doubao-acp-shim shim/shim.c
+          chmod 0755 dist/doubao-acp-shim
+      - name: Checksum (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $asset = "${{ matrix.asset }}"
+          $hash = (Get-FileHash "dist/$asset" -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $asset" | Set-Content "dist/$asset.sha256" -Encoding ascii
+      - name: Checksum (macOS)
+        if: runner.os == 'macOS'
+        run: cd dist && shasum -a 256 "${{ matrix.asset }}" > "${{ matrix.asset }}.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.artifact }}
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    needs: [verify-tag, build]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+      - name: Verify both platform assets
+        run: |
+          test -s dist/doubao-acp-shim.exe
+          test -s dist/doubao-acp-shim
+          (cd dist && sha256sum -c doubao-acp-shim.exe.sha256 && sha256sum -c doubao-acp-shim.sha256)
+      - name: Publish one release after every artifact passes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: |
+          gh release create "$RELEASE_TAG" \
+            dist/doubao-acp-shim.exe dist/doubao-acp-shim \
+            dist/doubao-acp-shim.exe.sha256 dist/doubao-acp-shim.sha256 \
+            --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes --title "Doubao ACP Bridge $RELEASE_TAG"

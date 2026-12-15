@@ -4,9 +4,10 @@
 // the agentCmdOverrides.kimi wiring is applied by the person in Orca's Settings
 // UI (directory policy forbids plugins writing Orca's private databases).
 import type { OrcaWorkerApi } from 'orca/worker'
-import type { DoubaoAction, DoubaoStatus, DoubaoUsage } from './protocol'
+import type { DoubaoAction, DoubaoLoginState, DoubaoStatus, DoubaoUsage } from './protocol'
 import { existsSync, readFileSync, statSync, mkdirSync, copyFileSync, readdirSync, renameSync, writeFileSync, rmSync, chmodSync, realpathSync } from 'node:fs'
-import { execFile } from 'node:child_process'
+import { execFile, spawn, type ChildProcessByStdio } from 'node:child_process'
+import type { Readable } from 'node:stream'
 import { createHash } from 'node:crypto'
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -24,21 +25,20 @@ const DOUBAO_HOME = IS_WIN
   ? join(LOCALAPPDATA, 'doubao_cli', 'app', 'current')
   : join(HOME, 'Library', 'Application Support', 'doubao_cli', 'app', 'current')
 /** Native Doubao CLI executable. The npm wrapper hangs without a TTY, so never use it. */
-const DOUBAO_EXE = join(DOUBAO_HOME, IS_WIN ? 'doubao.exe' : 'doubao')
+const DOUBAO_EXE = process.env.DOUBAO_ACP_CLI_EXE || join(DOUBAO_HOME, IS_WIN ? 'doubao.exe' : 'doubao')
 /** Where the shim is installed unless the person points `shimDir` somewhere else. */
 const DEFAULT_SHIM_DIR = IS_WIN ? join(LOCALAPPDATA, 'doubao-acp', 'bin') : join(HOME, '.doubao-acp', 'bin')
 const SHIM_NAME = IS_WIN ? 'doubao-acp-shim.exe' : 'doubao-acp-shim'
 const SHIM_ASSET = join('assets', SHIM_NAME)
 /** Orca's directory rejects executables inside the tagged commit, so marketplace installs fetch a pinned release asset. */
-type ShimRelease = { url: string; sha256: string }
+type ShimRelease = { url: string }
 const SHIM_RELEASES: Record<string, ShimRelease | undefined> = {
   'win32-x64': {
-    url: 'https://github.com/maolouis/orca-plugin-doubao/releases/download/v0.3.12/doubao-acp-shim.exe',
-    sha256: '7f340b832c50f88850c015334a2adcf004b2e06d9fb2f7168264c06a251582f3'
+    url: 'https://github.com/maolouis/orca-plugin-doubao/releases/download/v0.4.0/doubao-acp-shim.exe'
   },
-  // The macOS release asset is not published yet; fill this in with its URL and
-  // SHA-256 and installShim() will prefer it over compiling shim/shim.c locally.
-  'darwin-arm64': undefined
+  'darwin-arm64': {
+    url: 'https://github.com/maolouis/orca-plugin-doubao/releases/download/v0.4.0/doubao-acp-shim'
+  }
 }
 const EFFORT_NAME = 'doubao-acp-effort.txt'
 const EFFORT_VALUES = ['auto', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'] as const
@@ -55,13 +55,11 @@ const EFFORT_LABELS: Record<string, string> = {
 const BACKUP_ROOT = IS_WIN ? join(LOCALAPPDATA, 'doubao-acp', 'backups') : join(HOME, '.doubao-acp', 'backups')
 /** Orca keeps its state under %APPDATA%\orca (a junction on machines that moved it). */
 const DB = join(ORCA_DATA_DIR, 'profiles', 'local-default', 'profile-state.db')
-/** Vendor CLI JS restored by an explicit rollback (the shim never patches it). */
-const CLI_ROUTER_MAIN_JS = join(DOUBAO_HOME, 'resources', 'js_app', 'entry-cli-router', 'main.js')
 /** Cookie header copied from the signed-in Doubao desktop profile. */
 const USAGE_COOKIE = IS_WIN ? join(LOCALAPPDATA, 'doubao-acp', 'doubao-cookie.txt') : join(HOME, '.doubao-acp', 'doubao-cookie.txt')
-const COOKIE_SCRIPT = IS_WIN ? 'tools/refresh-doubao-cookie.ps1' : 'tools/refresh-doubao-cookie.py'
-const COOKIE_COMMAND = IS_WIN ? '以管理员身份运行 tools/refresh-doubao-cookie.ps1' : '运行 python3 tools/refresh-doubao-cookie.py'
 const USAGE_BASE = 'https://www.doubao.com'
+const USAGE_OFFICIAL_URL = 'https://www.doubao.com/chat/'
+const USAGE_OFFICIAL_PATH = '豆包网页或客户端：设置 → 订阅豆包专业版 → 订阅与额度管理'
 const USAGE_QUERY =
   '?version_code=20800&language=zh&device_platform=web&doubao_device_platform=web&aid=497858&os=&real_aid=497858&pkg_type=release_version&pc_version=0.1.0&doubao_pc_version=0.1.0&region=&sys_region=&samantha_web=1&web_platform=desktop&use-olympus-account=1'
 const TOKEN_NOTE =
@@ -69,7 +67,13 @@ const TOKEN_NOTE =
 
 let api: OrcaWorkerApi | null = null
 let statusCache: { at: number; status: DoubaoStatus } | null = null
-let usageCache: { at: number; usage: DoubaoUsage } | null = null
+let usageCache: { at: number; userId: string | null; usage: DoubaoUsage } | null = null
+let lastAuthUserId: string | null = null
+let usageBlockedAfterAccountChange = false
+let loginProcess: ChildProcessByStdio<null, Readable, Readable> | null = null
+let loginTimer: ReturnType<typeof setTimeout> | null = null
+let loginSequence = 0
+let loginState: DoubaoLoginState = { state: 'idle', message: '尚未开始登录', qrAsset: null, startedAt: null }
 /** Timers/handles to release when Orca unloads the worker (deactivate). */
 const disposers: Array<() => void> = []
 
@@ -283,6 +287,21 @@ function run(file: string, args: string[], timeoutMs: number): Promise<{ ok: boo
   })
 }
 
+async function readAuth(verify = false): Promise<DoubaoStatus['auth']> {
+  if (!existsSync(DOUBAO_EXE)) return { state: 'failed', detail: `未找到 ${basename(DOUBAO_EXE)}`, userId: null }
+  const result = await run(DOUBAO_EXE, verify ? ['auth', 'status', '--verify'] : ['auth', 'status'], 20000)
+  const text = result.text.replace(/\s+/g, ' ').slice(0, 600)
+  const transient = /conflict|无法在线复核|稍后重试|timeout/i.test(result.text)
+  const denied = /未登录|尚未登录|not\s+logged\s+in|logged\s+out|expired/i.test(result.text)
+  const ok = result.ok && !denied && /登录成功|已通过验证|logged\s+in/i.test(result.text)
+  const userId = /(?:用户\s*ID|User\s*ID)\s*[：:]\s*([0-9]+)/i.exec(result.text)?.[1] ?? null
+  return {
+    state: transient ? 'unknown' : ok ? 'ok' : 'failed',
+    detail: text || (result.ok ? '无输出' : '命令执行失败'),
+    userId: ok ? userId : null
+  }
+}
+
 async function readBridge(shimPath: string): Promise<DoubaoStatus['bridge']> {
   const base = { dbPath: DB, dbExists: existsSync(DB), override: null as string | null, active: false, note: '' }
   if (!base.dbExists) return { ...base, note: '未找到 Orca 的 profile-state.db' }
@@ -319,20 +338,14 @@ async function buildStatus(force = false): Promise<DoubaoStatus> {
   const effortPath = join(dirname(shim), EFFORT_NAME)
 
   const cliExists = existsSync(DOUBAO_EXE)
-  let auth: DoubaoStatus['auth'] = { state: 'unknown', detail: '尚未检查' }
-  if (cliExists) {
-    // Local check, not --verify: the online verify call occasionally answers `conflict`
-    // when something else is checking at the same time, which would read as a failure.
-    const result = await run(DOUBAO_EXE, ['auth', 'status'], 20000)
-    const text = result.text.replace(/\s+/g, ' ').slice(0, 400)
-    const transient = /conflict|无法在线复核|稍后重试|timeout/i.test(result.text)
-    auth = {
-      state: transient ? 'unknown' : /登录成功|已通过验证|logged in/i.test(result.text) ? 'ok' : 'failed',
-      detail: text || (result.ok ? '无输出' : '命令执行失败')
-    }
-  } else {
-    auth = { state: 'failed', detail: `未找到 ${basename(DOUBAO_EXE)}` }
+  // Local check, not --verify: the online verify call occasionally answers
+  // `conflict` when another process checks at the same time.
+  const auth = await readAuth(false)
+  if (lastAuthUserId && auth.userId && lastAuthUserId !== auth.userId) {
+    usageCache = null
+    usageBlockedAfterAccountChange = true
   }
+  lastAuthUserId = auth.userId
 
   const shimExists = existsSync(shim)
   let bytes = 0
@@ -384,11 +397,14 @@ function compact(value: number): string {
   return String(Math.round(value * 10) / 10)
 }
 
-function emptyUsage(error: string): DoubaoUsage {
+function emptyUsage(error: string, state: DoubaoUsage['state'] = 'failed'): DoubaoUsage {
   return {
     checkedAt: Date.now(),
     ok: false,
+    state,
     error,
+    officialUrl: USAGE_OFFICIAL_URL,
+    officialPath: USAGE_OFFICIAL_PATH,
     quota: {
       remaining: 0,
       packageRemaining: 0,
@@ -423,10 +439,7 @@ async function postUsage(path: string, body: unknown, cookie: string): Promise<a
       } catch {
         written = '未知'
       }
-      throw new Error(
-        `豆包网页登录态已失效（${text || `code ${json.code}`}）。Cookie 文件写于 ${written}。` +
-          `请先在豆包桌面端重新登录，再${COOKIE_COMMAND}（${COOKIE_SCRIPT}）刷新 Cookie；面板会在 1 分钟内自动重试。`
-      )
+      throw new Error(`usage_auth_expired: 豆包网页授权已失效（${text || `code ${json.code}`}；本地文件写于 ${written}）`)
     }
     throw new Error(`code ${json.code ?? '?'}: ${text || '请求失败'}`)
   }
@@ -435,7 +448,28 @@ async function postUsage(path: string, body: unknown, cookie: string): Promise<a
 
 /** Read the quota pool and recent point-consuming entries. */
 async function buildUsage(force = false): Promise<DoubaoUsage> {
-  if (!force && usageCache && Date.now() - usageCache.at < 5 * 60 * 1000) return usageCache.usage
+  const auth = await readAuth(false)
+  if (auth.state !== 'ok') {
+    const state: DoubaoUsage['state'] = auth.state === 'failed' ? 'unauthorized' : 'failed'
+    return emptyUsage(
+      auth.state === 'failed'
+        ? `豆包 CLI 尚未登录。请先使用面板里的“登录 CLI”；${USAGE_OFFICIAL_PATH}。`
+        : `暂时无法确认豆包 CLI 登录状态：${auth.detail}`,
+      state
+    )
+  }
+  if (lastAuthUserId && auth.userId && lastAuthUserId !== auth.userId) {
+    usageCache = null
+    usageBlockedAfterAccountChange = true
+  }
+  lastAuthUserId = auth.userId
+  if (usageBlockedAfterAccountChange) {
+    return emptyUsage(
+      `账号刚刚发生变化，已清除旧账号额度缓存。为避免跨账号显示，本次不复用旧网页授权；请通过官方入口查看：${USAGE_OFFICIAL_PATH}。`,
+      'unavailable'
+    )
+  }
+  if (!force && usageCache && usageCache.userId === auth.userId && Date.now() - usageCache.at < 5 * 60 * 1000) return usageCache.usage
   let cookie = ''
   try {
     cookie = readFileSync(USAGE_COOKIE, 'utf8').trim()
@@ -443,8 +477,11 @@ async function buildUsage(force = false): Promise<DoubaoUsage> {
     cookie = ''
   }
   if (!cookie) {
-    const usage = emptyUsage(`未找到 Cookie：${USAGE_COOKIE}。请${COOKIE_COMMAND}（${COOKIE_SCRIPT}），从已登录的豆包会话复制凭证。`)
-    usageCache = { at: Date.now(), usage }
+    const usage = emptyUsage(
+      `插件没有可用的官方机器可读用量授权，不会提取或解密其他应用的登录凭据。请通过官方入口查看：${USAGE_OFFICIAL_PATH}。`,
+      'unavailable'
+    )
+    usageCache = { at: Date.now(), userId: auth.userId, usage }
     return usage
   }
 
@@ -524,6 +561,9 @@ async function buildUsage(force = false): Promise<DoubaoUsage> {
     const usage: DoubaoUsage = {
       checkedAt: Date.now(),
       ok: true,
+      state: buckets.length === 0 && summaries.length === 0 ? 'empty' : 'success',
+      officialUrl: USAGE_OFFICIAL_URL,
+      officialPath: USAGE_OFFICIAL_PATH,
       quota: {
         remaining: amount(q.total_remaining_amount),
         packageRemaining,
@@ -557,12 +597,19 @@ async function buildUsage(force = false): Promise<DoubaoUsage> {
       },
       tokenNote: TOKEN_NOTE
     }
-    usageCache = { at: Date.now(), usage }
+    usageCache = { at: Date.now(), userId: auth.userId, usage }
     return usage
   } catch (error) {
-    const usage = emptyUsage(error instanceof Error ? error.message : String(error))
+    const detail = error instanceof Error ? error.message : String(error)
+    const state: DoubaoUsage['state'] = detail.startsWith('usage_auth_expired:') ? 'expired' : 'failed'
+    const usage = emptyUsage(
+      state === 'expired'
+        ? `${detail.replace(/^usage_auth_expired:\s*/, '')}。请重新登录后通过官方入口确认：${USAGE_OFFICIAL_PATH}。`
+        : `额度查询请求失败：${detail}。可改用官方入口：${USAGE_OFFICIAL_PATH}。`,
+      state
+    )
     // Failures are cached for a minute only, so a refreshed Cookie shows up soon.
-    usageCache = { at: Date.now() - 4 * 60 * 1000, usage }
+    usageCache = { at: Date.now() - 4 * 60 * 1000, userId: auth.userId, usage }
     return usage
   }
 }
@@ -634,26 +681,20 @@ function cleanupPluginArtifacts(opts: { shimDir?: string } = {}): string[] {
       }
     } catch { /* best effort */ }
   }
-  // revert an opt-in session/delete patch of the vendor CLI, if we made one
-  const cliJs = CLI_ROUTER_MAIN_JS
-  const bak = `${cliJs}.before-session-delete`
-  try {
-    if (existsSync(bak)) {
-      copyFileSync(bak, cliJs)
-      rmSync(bak, { force: true })
-      removed.push(`${cliJs} (restored from backup)`)
-    }
-  } catch { /* best effort */ }
   return removed
 }
 
-/** Orca's catalog forbids binaries in the tagged tree; fetch the pinned release asset instead. */
+/** Orca's catalog forbids binaries in the tagged tree; fetch the release asset and its published checksum instead. */
 async function downloadShim(release: ShimRelease): Promise<Uint8Array> {
   const response = await fetch(release.url)
   if (!response.ok) throw new Error(`HTTP ${response.status} from GitHub Releases`)
   const bytes = new Uint8Array(await response.arrayBuffer())
+  const checksumResponse = await fetch(`${release.url}.sha256`)
+  if (!checksumResponse.ok) throw new Error(`HTTP ${checksumResponse.status} from release checksum`)
+  const expected = (await checksumResponse.text()).trim().split(/\s+/)[0]?.toLowerCase()
+  if (!/^[0-9a-f]{64}$/.test(expected ?? '')) throw new Error('Malformed release checksum')
   const hash = createHash('sha256').update(bytes).digest('hex')
-  if (hash !== release.sha256) throw new Error(`SHA-256 mismatch: got ${hash}`)
+  if (hash !== expected) throw new Error(`SHA-256 mismatch: got ${hash}`)
   return bytes
 }
 
@@ -766,7 +807,7 @@ async function patchOverride(next: string | null): Promise<DoubaoAction> {
   // Directory policy: never write Orca's private profile-state.db.
   if (next === null) {
     const removed = cleanupPluginArtifacts({ shimDir: await shimDir() })
-    steps.push(`已清理插件产物 ${removed.length} 项（shim/日志/cookie/effort/备份），并还原曾被显式补丁的 CLI main.js`)
+    steps.push(`已清理插件自有产物 ${removed.length} 项（shim/日志/cookie/effort/备份）`)
     steps.push('请在 Orca 设置 → Agent 命令覆盖 中删除 kimi 槽位，重启 Orca 即恢复原版 Kimi CLI')
     return { ok: true, steps, data: { removed } }
   }
@@ -776,6 +817,183 @@ async function patchOverride(next: string | null): Promise<DoubaoAction> {
   steps.push(`shim 已安装：${next}`)
   steps.push('请在 Orca 设置 → Agent 命令覆盖（agentCmdOverrides）把 kimi 指向上述路径，然后完全退出并重开 Orca')
   return { ok: true, steps, data: overrideSnippet(next) }
+}
+
+function loginQrAssets(): string[] {
+  const root = join(pluginDir(), 'assets')
+  return [join(root, 'doubao-login-qr-a.png'), join(root, 'doubao-login-qr-b.png')]
+}
+
+function clearLoginQr(): void {
+  for (const path of loginQrAssets()) {
+    try { rmSync(path, { force: true }) } catch { /* best effort */ }
+  }
+}
+
+function publishLogin(next: DoubaoLoginState): DoubaoLoginState {
+  loginState = next
+  try { api?.panels.post('doubao.loginChanged', next) } catch { /* no panel is open */ }
+  return next
+}
+
+function qrPathFromOutput(text: string): string | null {
+  const matches = text.match(/(?:[A-Za-z]:[\\/]|\/)[^\r\n"'<>]*?\.png/gi) ?? []
+  return matches.length ? matches[matches.length - 1].trim() : null
+}
+
+function publishQr(source: string): string {
+  if (!isAbsolute(source) || !existsSync(source)) throw new Error('官方 CLI 返回的二维码路径不可用')
+  const bytes = readFileSync(source)
+  if (bytes.length < 8 || bytes.length > 2 * 1024 * 1024 || !bytes.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))) {
+    throw new Error('官方 CLI 返回的文件不是有效的 PNG 二维码')
+  }
+  const assets = loginQrAssets()
+  const index = loginSequence++ % assets.length
+  mkdirSync(dirname(assets[index]), { recursive: true })
+  rmSync(assets[index], { force: true })
+  copyFileSync(source, assets[index])
+  const stale = assets[1 - index]
+  try { rmSync(stale, { force: true }) } catch { /* best effort */ }
+  return `assets/${basename(assets[index])}`
+}
+
+async function finishLoginSuccess(): Promise<DoubaoLoginState> {
+  const auth = await readAuth(true)
+  if (auth.state !== 'ok') {
+    return publishLogin({
+      state: 'failed',
+      message: `扫码流程已结束，但官方 CLI 未确认登录成功：${auth.detail}。请重试登录。`,
+      qrAsset: null,
+      startedAt: loginState.startedAt
+    })
+  }
+  const models = await run(DOUBAO_EXE, ['model', 'list', '--json'], 60000)
+  clearLoginQr()
+  statusCache = null
+  usageCache = null
+  usageBlockedAfterAccountChange = true
+  lastAuthUserId = auth.userId
+  const next = publishLogin({
+    state: 'signed-in',
+    message: `登录成功${auth.userId ? `（用户 ${auth.userId}）` : ''}；${models.ok ? '模型列表已刷新' : '模型刷新失败，请稍后点“刷新”重试'}。请新建聊天，避免复用旧账号会话。`,
+    qrAsset: null,
+    startedAt: loginState.startedAt
+  })
+  try { api?.panels.post('doubao.changed', await buildStatus(true)) } catch { /* panel may be closed */ }
+  try { api?.panels.post('doubao.usageChanged', await buildUsage(true)) } catch { /* panel may be closed */ }
+  return next
+}
+
+async function stopLogin(state: 'cancelled' | 'expired', message: string): Promise<DoubaoLoginState> {
+  const child = loginProcess
+  const next = publishLogin({ state, message, qrAsset: null, startedAt: loginState.startedAt })
+  if (loginTimer) { clearTimeout(loginTimer); loginTimer = null }
+  if (child && child.exitCode === null) {
+    await new Promise<void>((resolve) => {
+      const done = (): void => resolve()
+      child.once('close', done)
+      child.kill()
+      setTimeout(done, 2000).unref?.()
+    })
+  }
+  loginProcess = null
+  clearLoginQr()
+  return next
+}
+
+async function startLogin(): Promise<DoubaoLoginState> {
+  if (loginProcess && loginProcess.exitCode === null) return loginState
+  const auth = await readAuth(false)
+  if (auth.state === 'ok') {
+    return publishLogin({
+      state: 'signed-in',
+      message: `CLI 已登录${auth.userId ? `（用户 ${auth.userId}）` : ''}；不会自动退出。换号请使用“引导换号”并确认中断影响。`,
+      qrAsset: null,
+      startedAt: null
+    })
+  }
+  clearLoginQr()
+  const startedAt = Date.now()
+  publishLogin({ state: 'starting', message: '正在启动官方豆包 CLI 登录…', qrAsset: null, startedAt })
+  let output = ''
+  let cancelled = false
+  const child = spawn(DOUBAO_EXE, ['login', '--qr=png'], { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] })
+  loginProcess = child
+  const accept = (chunk: Buffer | string): void => {
+    output = `${output}${chunk.toString()}`.slice(-16 * 1024)
+    if (loginState.state === 'qr') return
+    const source = qrPathFromOutput(output)
+    if (!source) return
+    try {
+      const qrAsset = publishQr(source)
+      publishLogin({ state: 'qr', message: '请使用豆包 App 扫描本次官方 CLI 会话二维码。二维码只保存在本机，登录结束即清除。', qrAsset, startedAt })
+    } catch (error) {
+      publishLogin({ state: 'failed', message: error instanceof Error ? error.message : String(error), qrAsset: null, startedAt })
+      cancelled = true
+      child.kill()
+    }
+  }
+  child.stdout.on('data', accept)
+  child.stderr.on('data', accept)
+  child.on('error', (error) => {
+    clearLoginQr()
+    loginProcess = null
+    publishLogin({ state: 'failed', message: `无法启动官方 CLI 登录：${error.message}`, qrAsset: null, startedAt })
+  })
+  child.on('close', (code) => {
+    if (loginTimer) { clearTimeout(loginTimer); loginTimer = null }
+    loginProcess = null
+    if (cancelled || loginState.state === 'cancelled' || loginState.state === 'expired') return
+    void (async () => {
+      if (code === 0) await finishLoginSuccess()
+      else {
+        clearLoginQr()
+        const expired = /二维码.*(过期|失效)|expired|timed?\s*out/i.test(output)
+        publishLogin({
+          state: expired ? 'expired' : 'failed',
+          message: expired ? '二维码已过期，请点“刷新二维码”重新发起官方登录。' : `官方 CLI 登录失败（exit ${code ?? '?'}）。当前账号未恢复时，请重新点“登录 CLI”。`,
+          qrAsset: null,
+          startedAt
+        })
+      }
+    })()
+  })
+  loginTimer = setTimeout(() => {
+    cancelled = true
+    void stopLogin('expired', '二维码等待超过 2 分钟，已取消本次登录。请刷新二维码后重试。')
+  }, 2 * 60 * 1000)
+  loginTimer.unref?.()
+  return loginState
+}
+
+async function switchAccount(): Promise<DoubaoLoginState> {
+  if (loginProcess) await stopLogin('cancelled', '已取消上一轮登录。')
+  usageCache = null
+  usageBlockedAfterAccountChange = true
+  statusCache = null
+  const result = await run(DOUBAO_EXE, ['logout'], 30000)
+  if (!result.ok) {
+    return publishLogin({
+      state: 'failed',
+      message: `官方退出登录失败，未继续换号：${result.text || '命令失败'}。原账号可能仍有效；请点刷新确认，必要时重新登录原账号。`,
+      qrAsset: null,
+      startedAt: null
+    })
+  }
+  lastAuthUserId = null
+  return startLogin()
+}
+
+/** Narrow integration hooks for the repository's fake-CLI tests. */
+export const testHooks = {
+  loginState: (): DoubaoLoginState => loginState,
+  startLogin,
+  stopLogin,
+  switchAccount,
+  clearLoginQr,
+  qrPathFromOutput,
+  publishQr,
+  readAuth
 }
 
 export default function activate(orca: OrcaWorkerApi): void {
@@ -789,6 +1007,17 @@ export default function activate(orca: OrcaWorkerApi): void {
       // No panel is subscribed right now.
     }
     return usage
+  })
+  orca.panels.handle('doubao.login.state', async () => loginState)
+  orca.panels.handle('doubao.login.start', async () => startLogin())
+  orca.panels.handle('doubao.login.cancel', async () => stopLogin('cancelled', '已取消本次登录；未对现有已登录账号执行退出。'))
+  orca.panels.handle('doubao.login.refresh', async () => {
+    if (loginProcess) await stopLogin('cancelled', '正在刷新二维码…')
+    return startLogin()
+  })
+  orca.panels.handle('doubao.account.switch', async ({ confirmed }) => {
+    if (confirmed !== true) throw new Error('换号必须由面板明确确认')
+    return switchAccount()
   })
 
   orca.commands.register('doubao.check', async () => {
@@ -863,7 +1092,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     return writeEffort(path, effort)
   })
 
-  orca.panels.handle('doubao.logs', async ({ lines } = { lines: 30 }) => ({
+  orca.panels.handle('doubao.logs', async ({ lines }) => ({
     text: tail(join(await shimDir(), 'logs', 'shim.log'), Math.max(1, Math.min(lines ?? 30, 200))).join('\n')
   }))
 }
@@ -909,6 +1138,12 @@ export async function deactivate(): Promise<void> {
   } catch {
     // best effort
   }
+  if (loginTimer) { clearTimeout(loginTimer); loginTimer = null }
+  if (loginProcess && loginProcess.exitCode === null) {
+    try { loginProcess.kill() } catch { /* only our own login child */ }
+  }
+  loginProcess = null
+  clearLoginQr()
   api = null
   statusCache = null
   usageCache = null
