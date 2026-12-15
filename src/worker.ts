@@ -31,15 +31,14 @@ const DEFAULT_SHIM_DIR = IS_WIN ? join(LOCALAPPDATA, 'doubao-acp', 'bin') : join
 const SHIM_NAME = IS_WIN ? 'doubao-acp-shim.exe' : 'doubao-acp-shim'
 const SHIM_ASSET = join('assets', SHIM_NAME)
 /** Orca's directory rejects executables inside the tagged commit, so marketplace installs fetch a pinned release asset. */
-type ShimRelease = { url: string; sha256: string }
+type ShimRelease = { url: string }
 const SHIM_RELEASES: Record<string, ShimRelease | undefined> = {
   'win32-x64': {
-    url: 'https://github.com/maolouis/orca-plugin-doubao/releases/download/v0.3.12/doubao-acp-shim.exe',
-    sha256: '7f340b832c50f88850c015334a2adcf004b2e06d9fb2f7168264c06a251582f3'
+    url: 'https://github.com/maolouis/orca-plugin-doubao/releases/download/v0.4.0/doubao-acp-shim.exe'
   },
-  // The macOS release asset is not published yet; fill this in with its URL and
-  // SHA-256 and installShim() will prefer it over compiling shim/shim.c locally.
-  'darwin-arm64': undefined
+  'darwin-arm64': {
+    url: 'https://github.com/maolouis/orca-plugin-doubao/releases/download/v0.4.0/doubao-acp-shim'
+  }
 }
 const EFFORT_NAME = 'doubao-acp-effort.txt'
 const EFFORT_VALUES = ['auto', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'] as const
@@ -685,13 +684,17 @@ function cleanupPluginArtifacts(opts: { shimDir?: string } = {}): string[] {
   return removed
 }
 
-/** Orca's catalog forbids binaries in the tagged tree; fetch the pinned release asset instead. */
+/** Orca's catalog forbids binaries in the tagged tree; fetch the release asset and its published checksum instead. */
 async function downloadShim(release: ShimRelease): Promise<Uint8Array> {
   const response = await fetch(release.url)
   if (!response.ok) throw new Error(`HTTP ${response.status} from GitHub Releases`)
   const bytes = new Uint8Array(await response.arrayBuffer())
+  const checksumResponse = await fetch(`${release.url}.sha256`)
+  if (!checksumResponse.ok) throw new Error(`HTTP ${checksumResponse.status} from release checksum`)
+  const expected = (await checksumResponse.text()).trim().split(/\s+/)[0]?.toLowerCase()
+  if (!/^[0-9a-f]{64}$/.test(expected ?? '')) throw new Error('Malformed release checksum')
   const hash = createHash('sha256').update(bytes).digest('hex')
-  if (hash !== release.sha256) throw new Error(`SHA-256 mismatch: got ${hash}`)
+  if (hash !== expected) throw new Error(`SHA-256 mismatch: got ${hash}`)
   return bytes
 }
 
