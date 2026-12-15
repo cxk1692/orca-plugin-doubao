@@ -5,24 +5,41 @@
 // UI (directory policy forbids plugins writing Orca's private databases).
 import type { OrcaWorkerApi } from 'orca/worker'
 import type { DoubaoAction, DoubaoStatus, DoubaoUsage } from './protocol'
-import { existsSync, readFileSync, statSync, mkdirSync, copyFileSync, readdirSync, renameSync, writeFileSync, rmSync } from 'node:fs'
+import { existsSync, readFileSync, statSync, mkdirSync, copyFileSync, readdirSync, renameSync, writeFileSync, rmSync, chmodSync, realpathSync } from 'node:fs'
 import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { dirname, join } from 'node:path'
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { homedir } from 'node:os'
 
+const IS_WIN = process.platform === 'win32'
+const IS_MAC = process.platform === 'darwin'
+const HOME = process.env.HOME ?? homedir()
 const LOCALAPPDATA = process.env.LOCALAPPDATA ?? join(process.env.USERPROFILE ?? '', 'AppData', 'Local')
 const APPDATA = process.env.APPDATA ?? join(process.env.USERPROFILE ?? '', 'AppData', 'Roaming')
 
-/** Native Doubao CLI executable. The npm `doubao.cmd` wrapper hangs without a TTY, so never use it. */
-const DOUBAO_EXE = join(LOCALAPPDATA, 'doubao_cli', 'app', 'current', 'doubao.exe')
+/** Orca's data root: %APPDATA%\orca or ~/Library/Application Support/orca. */
+const ORCA_DATA_DIR = IS_WIN ? join(APPDATA, 'orca') : join(HOME, 'Library', 'Application Support', 'orca')
+const DOUBAO_HOME = IS_WIN
+  ? join(LOCALAPPDATA, 'doubao_cli', 'app', 'current')
+  : join(HOME, 'Library', 'Application Support', 'doubao_cli', 'app', 'current')
+/** Native Doubao CLI executable. The npm wrapper hangs without a TTY, so never use it. */
+const DOUBAO_EXE = join(DOUBAO_HOME, IS_WIN ? 'doubao.exe' : 'doubao')
 /** Where the shim is installed unless the person points `shimDir` somewhere else. */
-const DEFAULT_SHIM_DIR = join(LOCALAPPDATA, 'doubao-acp', 'bin')
-const SHIM_NAME = 'doubao-acp-shim.exe'
+const DEFAULT_SHIM_DIR = IS_WIN ? join(LOCALAPPDATA, 'doubao-acp', 'bin') : join(HOME, '.doubao-acp', 'bin')
+const SHIM_NAME = IS_WIN ? 'doubao-acp-shim.exe' : 'doubao-acp-shim'
 const SHIM_ASSET = join('assets', SHIM_NAME)
-/** Orca's directory rejects executables inside the tagged commit, so marketplace installs fetch the pinned release asset. */
-const SHIM_RELEASE_URL = 'https://github.com/maolouis/orca-plugin-doubao/releases/download/v0.3.12/doubao-acp-shim.exe'
-const SHIM_SHA256 = '7f340b832c50f88850c015334a2adcf004b2e06d9fb2f7168264c06a251582f3'
+/** Orca's directory rejects executables inside the tagged commit, so marketplace installs fetch a pinned release asset. */
+type ShimRelease = { url: string; sha256: string }
+const SHIM_RELEASES: Record<string, ShimRelease | undefined> = {
+  'win32-x64': {
+    url: 'https://github.com/maolouis/orca-plugin-doubao/releases/download/v0.3.12/doubao-acp-shim.exe',
+    sha256: '7f340b832c50f88850c015334a2adcf004b2e06d9fb2f7168264c06a251582f3'
+  },
+  // The macOS release asset is not published yet; fill this in with its URL and
+  // SHA-256 and installShim() will prefer it over compiling shim/shim.c locally.
+  'darwin-arm64': undefined
+}
 const EFFORT_NAME = 'doubao-acp-effort.txt'
 const EFFORT_VALUES = ['auto', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'] as const
 const EFFORT_LABELS: Record<string, string> = {
@@ -35,11 +52,15 @@ const EFFORT_LABELS: Record<string, string> = {
   xhigh: '极高',
   max: '最高'
 }
-const BACKUP_ROOT = join(LOCALAPPDATA, 'doubao-acp', 'backups')
+const BACKUP_ROOT = IS_WIN ? join(LOCALAPPDATA, 'doubao-acp', 'backups') : join(HOME, '.doubao-acp', 'backups')
 /** Orca keeps its state under %APPDATA%\orca (a junction on machines that moved it). */
-const DB = join(APPDATA, 'orca', 'profiles', 'local-default', 'profile-state.db')
+const DB = join(ORCA_DATA_DIR, 'profiles', 'local-default', 'profile-state.db')
+/** Vendor CLI JS restored by an explicit rollback (the shim never patches it). */
+const CLI_ROUTER_MAIN_JS = join(DOUBAO_HOME, 'resources', 'js_app', 'entry-cli-router', 'main.js')
 /** Cookie header copied from the signed-in Doubao desktop profile. */
-const USAGE_COOKIE = join(LOCALAPPDATA, 'doubao-acp', 'doubao-cookie.txt')
+const USAGE_COOKIE = IS_WIN ? join(LOCALAPPDATA, 'doubao-acp', 'doubao-cookie.txt') : join(HOME, '.doubao-acp', 'doubao-cookie.txt')
+const COOKIE_SCRIPT = IS_WIN ? 'tools/refresh-doubao-cookie.ps1' : 'tools/refresh-doubao-cookie.py'
+const COOKIE_COMMAND = IS_WIN ? '以管理员身份运行 tools/refresh-doubao-cookie.ps1' : '运行 python3 tools/refresh-doubao-cookie.py'
 const USAGE_BASE = 'https://www.doubao.com'
 const USAGE_QUERY =
   '?version_code=20800&language=zh&device_platform=web&doubao_device_platform=web&aid=497858&os=&real_aid=497858&pkg_type=release_version&pc_version=0.1.0&doubao_pc_version=0.1.0&region=&sys_region=&samantha_web=1&web_platform=desktop&use-olympus-account=1'
@@ -167,27 +188,49 @@ function writeEffort(path: string, effort: string): DoubaoAction {
   }
 }
 
+/** A plugin root is ours only when its manifest says so. */
+function isOwnPluginDir(dir: string): boolean {
+  try {
+    const manifest = JSON.parse(readFileSync(join(dir, 'orca-plugin.json'), 'utf8')) as { id?: string }
+    return manifest.id === 'doubao-acp'
+  } catch {
+    return false
+  }
+}
+
 /** The plugin's own folder: dirname of this worker file (src/worker.ts), or an installed copy. */
 function pluginDir(): string {
+  const candidates: string[] = []
   try {
-    const candidate = dirname(dirname(fileURLToPath(import.meta.url)))
-    if (existsSync(join(candidate, SHIM_ASSET))) return candidate
+    candidates.push(dirname(dirname(fileURLToPath(import.meta.url))))
   } catch {
     // import.meta is unavailable outside an ES module; fall through.
   }
-  const candidates: string[] = [process.cwd()]
+  candidates.push(process.cwd())
+  // Installed plugins live at <orca>/plugins/<key>/<content-hash> with `current`
+  // as either a text pointer or a symlink.
   try {
-    for (const name of readdirSync(join(APPDATA, 'orca', 'plugins'))) {
-      if (!name.toLowerCase().endsWith('.doubao-acp')) continue
-      const root = join(APPDATA, 'orca', 'plugins', name)
-      const pointer = readFileSync(join(root, 'current'), 'utf8').trim()
-      if (pointer) candidates.push(join(root, pointer))
+    for (const name of readdirSync(join(ORCA_DATA_DIR, 'plugins'))) {
+      const root = join(ORCA_DATA_DIR, 'plugins', name)
+      let pointer = ''
+      try {
+        pointer = readFileSync(join(root, 'current'), 'utf8').trim()
+      } catch {
+        // `current` is a symlink (or missing); realpath handles the symlink case.
+      }
+      if (pointer) candidates.push(isAbsolute(pointer) ? pointer : join(root, pointer))
+      try {
+        candidates.push(realpathSync(join(root, 'current')))
+      } catch {
+        // No `current` entry.
+      }
+      candidates.push(root)
     }
   } catch {
     // No plugins folder yet.
   }
   for (const dir of candidates) {
-    if (existsSync(join(dir, SHIM_ASSET))) return dir
+    if (isOwnPluginDir(dir)) return dir
   }
   return candidates[0] ?? ''
 }
@@ -195,7 +238,40 @@ function pluginDir(): string {
 async function shimDir(): Promise<string> {
   const configured = api ? ((await api.settings.get('shimDir')) ?? '') : ''
   const dir = String(configured).trim()
-  return dir.length > 0 ? dir : DEFAULT_SHIM_DIR
+  if (dir.length === 0) return DEFAULT_SHIM_DIR
+  if (!IS_WIN && (dir === '~' || dir.startsWith('~/'))) return join(HOME, dir.slice(2))
+  return dir
+}
+
+function shimRelease(): ShimRelease | null {
+  const exact = SHIM_RELEASES[`${process.platform}-${process.arch}`]
+  if (exact) return exact
+  // Any other win32 arch still gets the x64 build (the only Windows asset).
+  return IS_WIN ? (SHIM_RELEASES['win32-x64'] ?? null) : null
+}
+
+function stripQuotes(value: string): string {
+  const trimmed = value.trim()
+  return /^".*"$/.test(trimmed) ? trimmed.slice(1, -1) : trimmed
+}
+
+/** Compare an override against a shim path: exact after normalisation, or same file name. */
+function sameBridgePath(a: string, b: string): boolean {
+  const key = (value: string): string => {
+    const clean = stripQuotes(value)
+    if (IS_WIN) return clean.toLowerCase()
+    let normalized = resolve(clean)
+    try {
+      if (existsSync(normalized)) normalized = realpathSync(normalized)
+    } catch {
+      // Keep the resolved path.
+    }
+    return normalized
+  }
+  if (key(a) === key(b)) return true
+  const nameA = basename(stripQuotes(a))
+  const nameB = basename(stripQuotes(b))
+  return nameA === nameB && nameA.toLowerCase() === SHIM_NAME.toLowerCase()
 }
 
 function run(file: string, args: string[], timeoutMs: number): Promise<{ ok: boolean; text: string }> {
@@ -220,7 +296,7 @@ async function readBridge(shimPath: string): Promise<DoubaoStatus['bridge']> {
       if (!row) return { ...base, note: 'Orca 设置记录缺失' }
       const settings = JSON.parse(row.payload) as { agentCmdOverrides?: Record<string, string> }
       const override = settings.agentCmdOverrides?.kimi ?? null
-      const active = override !== null && override.toLowerCase() === shimPath.toLowerCase()
+      const active = override !== null && sameBridgePath(override, shimPath)
       return {
         ...base,
         override,
@@ -255,7 +331,7 @@ async function buildStatus(force = false): Promise<DoubaoStatus> {
       detail: text || (result.ok ? '无输出' : '命令执行失败')
     }
   } else {
-    auth = { state: 'failed', detail: '未找到 doubao.exe' }
+    auth = { state: 'failed', detail: `未找到 ${basename(DOUBAO_EXE)}` }
   }
 
   const shimExists = existsSync(shim)
@@ -274,6 +350,8 @@ async function buildStatus(force = false): Promise<DoubaoStatus> {
     env: {
       cwd: process.cwd(),
       node: process.version,
+      platform: process.platform,
+      arch: process.arch,
       pluginDir: dir,
       shimDir: dirname(shim)
     },
@@ -347,7 +425,7 @@ async function postUsage(path: string, body: unknown, cookie: string): Promise<a
       }
       throw new Error(
         `豆包网页登录态已失效（${text || `code ${json.code}`}）。Cookie 文件写于 ${written}。` +
-          '请先在豆包桌面端重新登录，再以管理员身份运行 tools/refresh-doubao-cookie.ps1 刷新 Cookie；面板会在 1 分钟内自动重试。'
+          `请先在豆包桌面端重新登录，再${COOKIE_COMMAND}（${COOKIE_SCRIPT}）刷新 Cookie；面板会在 1 分钟内自动重试。`
       )
     }
     throw new Error(`code ${json.code ?? '?'}: ${text || '请求失败'}`)
@@ -365,7 +443,7 @@ async function buildUsage(force = false): Promise<DoubaoUsage> {
     cookie = ''
   }
   if (!cookie) {
-    const usage = emptyUsage(`未找到 Cookie：${USAGE_COOKIE}。请运行一次 tools/refresh-doubao-cookie.ps1，从已登录的豆包会话复制凭证。`)
+    const usage = emptyUsage(`未找到 Cookie：${USAGE_COOKIE}。请${COOKIE_COMMAND}（${COOKIE_SCRIPT}），从已登录的豆包会话复制凭证。`)
     usageCache = { at: Date.now(), usage }
     return usage
   }
@@ -528,6 +606,7 @@ function cleanupPluginArtifacts(opts: { shimDir?: string } = {}): string[] {
     for (const name of readdirSync(shimDir)) {
       if (
         name === SHIM_NAME ||
+        name.startsWith(`${SHIM_NAME}.tmp-`) ||
         name.startsWith(`${SHIM_NAME}.old-`) ||
         name.startsWith(`${SHIM_NAME}.running-`) ||
         name.startsWith(`${SHIM_NAME}.before-`)
@@ -556,7 +635,7 @@ function cleanupPluginArtifacts(opts: { shimDir?: string } = {}): string[] {
     } catch { /* best effort */ }
   }
   // revert an opt-in session/delete patch of the vendor CLI, if we made one
-  const cliJs = join(LOCALAPPDATA, 'doubao_cli', 'app', 'current', 'resources', 'js_app', 'entry-cli-router', 'main.js')
+  const cliJs = CLI_ROUTER_MAIN_JS
   const bak = `${cliJs}.before-session-delete`
   try {
     if (existsSync(bak)) {
@@ -569,58 +648,116 @@ function cleanupPluginArtifacts(opts: { shimDir?: string } = {}): string[] {
 }
 
 /** Orca's catalog forbids binaries in the tagged tree; fetch the pinned release asset instead. */
-async function downloadShim(): Promise<Uint8Array> {
-  const response = await fetch(SHIM_RELEASE_URL)
+async function downloadShim(release: ShimRelease): Promise<Uint8Array> {
+  const response = await fetch(release.url)
   if (!response.ok) throw new Error(`HTTP ${response.status} from GitHub Releases`)
   const bytes = new Uint8Array(await response.arrayBuffer())
   const hash = createHash('sha256').update(bytes).digest('hex')
-  if (hash !== SHIM_SHA256) throw new Error(`SHA-256 mismatch: got ${hash}`)
+  if (hash !== release.sha256) throw new Error(`SHA-256 mismatch: got ${hash}`)
   return bytes
 }
 
-/** Replace the shim even when an Orca chat still holds the old exe open. */
-async function installShim(asset: string | null, dest: string): Promise<string[]> {
+/** Replace the shim even when an Orca chat still holds the old binary open. */
+async function installShim(pluginRoot: string, dest: string): Promise<string[]> {
   const steps: string[] = []
-  let bytes: Uint8Array
-  if (asset !== null) {
-    bytes = readFileSync(asset)
-    steps.push(`使用随包 Shim：${asset}`)
-  } else {
-    bytes = await downloadShim()
-    steps.push('已从 GitHub Release 下载 Shim，SHA-256 校验通过')
-  }
+  const asset = join(pluginRoot, SHIM_ASSET)
+  const release = shimRelease()
+  const tmp = `${dest}.tmp-${process.pid}-${Date.now()}`
+  let bytes: Uint8Array | null = null
+  let compiled = false
   try {
-    writeFileSync(dest, bytes)
+    if (existsSync(asset)) {
+      bytes = readFileSync(asset)
+      steps.push(`使用随包 Shim：${asset}`)
+    } else if (release) {
+      bytes = await downloadShim(release)
+      steps.push('已从 GitHub Release 下载 Shim，SHA-256 校验通过')
+    } else if (IS_MAC) {
+      // No prebuilt darwin asset yet: build the audited source with the local CLT.
+      const source = join(pluginRoot, 'shim', 'shim.c')
+      if (!existsSync(source)) throw new Error(`未找到预编译 Shim，也没有可编译的源码：${source}`)
+      steps.push(`当前平台没有预编译资产，正在用本机 clang 编译：${source}`)
+      const result = await run('xcrun', ['clang', '-O2', '-pthread', '-o', tmp, source], 60000)
+      if (!result.ok) {
+        const tools = await run('xcode-select', ['-p'], 5000)
+        const missing = /unable to find utility|command line tools|not a developer tool|xcrun: error/i.test(result.text) || !tools.ok
+        throw new Error(
+          `编译 Shim 失败：${result.text || 'xcrun clang 未成功退出'}。` +
+            (missing ? '未检测到 Xcode Command Line Tools，请先运行 `xcode-select --install`。' : '请确认本机 clang 可用。')
+        )
+      }
+      compiled = true
+      steps.push('已用本机 clang 编译 Shim')
+    } else {
+      throw new Error('当前平台没有配置 Shim Release 资产，也没有可用的本地编译路径。')
+    }
+
+    if (IS_WIN) {
+      if (!bytes) throw new Error('Shim 内容为空')
+      try {
+        writeFileSync(dest, bytes)
+        steps.push(`已安装 Shim：${dest}`)
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code
+        if (code !== 'EBUSY' && code !== 'EPERM' && code !== 'EACCES') throw error
+        const old = `${dest}.old-${Date.now()}`
+        renameSync(dest, old)
+        writeFileSync(dest, bytes)
+        steps.push(`已安装 Shim：${dest}`)
+        steps.push(`旧 Shim 正在被占用，已改名到 ${old}。重启 Orca 或开一个新聊天即可使用新桥接。`)
+      }
+      return steps
+    }
+
+    if (!compiled) {
+      if (!bytes) throw new Error('Shim 内容为空')
+      writeFileSync(tmp, bytes, { mode: 0o755 })
+    }
+    chmodSync(tmp, 0o755)
+    try {
+      renameSync(tmp, dest)
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code
+      if (code !== 'ETXTBSY' && code !== 'EBUSY' && code !== 'EPERM' && code !== 'EACCES') throw error
+      const old = `${dest}.old-${Date.now()}`
+      renameSync(dest, old)
+      renameSync(tmp, dest)
+      steps.push(`旧 Shim 正在被占用，已改名到 ${old}。重启 Orca 或开一个新聊天即可使用新桥接。`)
+    }
     steps.push(`已安装 Shim：${dest}`)
-  } catch (error) {
-    const code = (error as NodeJS.ErrnoException).code
-    if (code !== 'EBUSY' && code !== 'EPERM' && code !== 'EACCES') throw error
-    const old = `${dest}.old-${Date.now()}`
-    renameSync(dest, old)
-    writeFileSync(dest, bytes)
-    steps.push(`已安装 Shim：${dest}`)
-    steps.push(`旧 Shim 正在被占用，已改名到 ${old}。重启 Orca 或开一个新聊天即可使用新桥接。`)
+    return steps
+  } finally {
+    if (!IS_WIN) {
+      try {
+        rmSync(tmp, { force: true })
+      } catch {
+        // Already renamed into place.
+      }
+    }
   }
-  return steps
 }
 
 async function patchOverride(next: string | null): Promise<DoubaoAction> {
   const steps: string[] = []
-  const dir = pluginDir()
-  const asset = join(dir, SHIM_ASSET)
-  const bundled = existsSync(asset)
   if (next !== null) {
     mkdirSync(dirname(next), { recursive: true })
     try {
-      steps.push(...(await installShim(bundled ? asset : null, next)))
+      steps.push(...(await installShim(pluginDir(), next)))
     } catch (error) {
+      const release = shimRelease()
       return {
         ok: false,
         steps: [
           ...steps,
           `安装 Shim 失败：${error instanceof Error ? error.message : String(error)}`,
-          `下载地址：${SHIM_RELEASE_URL}`,
-          '也可以在本地用 gcc 编译 shim/shim.c，放到上方 assets 路径后再点一次安装。'
+          release
+            ? `下载地址：${release.url}`
+            : IS_MAC
+              ? 'macOS 首次编译需要 Xcode Command Line Tools：xcode-select --install'
+              : '当前平台没有可用的预编译 Shim 资产。',
+          IS_MAC
+            ? '也可以手动执行 xcrun clang -O2 -pthread -o <目标> shim/shim.c 后重新点安装。'
+            : '也可以在本地用 gcc 编译 shim/shim.c，放到上方 assets 路径后再点一次安装。'
         ]
       }
     }
@@ -628,10 +765,13 @@ async function patchOverride(next: string | null): Promise<DoubaoAction> {
 
   // Directory policy: never write Orca's private profile-state.db.
   if (next === null) {
-    const removed = cleanupPluginArtifacts()
+    const removed = cleanupPluginArtifacts({ shimDir: await shimDir() })
     steps.push(`已清理插件产物 ${removed.length} 项（shim/日志/cookie/effort/备份），并还原曾被显式补丁的 CLI main.js`)
     steps.push('请在 Orca 设置 → Agent 命令覆盖 中删除 kimi 槽位，重启 Orca 即恢复原版 Kimi CLI')
     return { ok: true, steps, data: { removed } }
+  }
+  if (/\s/.test(next)) {
+    steps.push('注意：安装路径含空格，Orca 的 Agent 命令覆盖可能按空格切分；建议改到不含空格的目录。')
   }
   steps.push(`shim 已安装：${next}`)
   steps.push('请在 Orca 设置 → Agent 命令覆盖（agentCmdOverrides）把 kimi 指向上述路径，然后完全退出并重开 Orca')
@@ -743,7 +883,7 @@ async function bridgeStillWired(): Promise<boolean> {
       const settings = JSON.parse(row.payload) as { agentCmdOverrides?: Record<string, string> }
       const override = settings.agentCmdOverrides?.kimi
       if (!override) return false
-      return override.toLowerCase().endsWith(SHIM_NAME)
+      return basename(stripQuotes(override)).toLowerCase() === SHIM_NAME.toLowerCase()
     } finally {
       db.close()
     }
@@ -765,7 +905,7 @@ export async function deactivate(): Promise<void> {
     }
   }
   try {
-    if (!(await bridgeStillWired())) cleanupPluginArtifacts()
+    if (!(await bridgeStillWired())) cleanupPluginArtifacts({ shimDir: await shimDir() })
   } catch {
     // best effort
   }

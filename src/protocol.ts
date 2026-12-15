@@ -4,6 +4,8 @@ export type DoubaoStatus = {
   env: {
     cwd: string
     node: string
+    platform: string
+    arch: string
     pluginDir: string
     shimDir: string
   }

@@ -1,10 +1,31 @@
+#if !defined(_WIN32)
+#define _DARWIN_C_SOURCE 1
+#endif
+
+#if defined(_WIN32)
 #include <windows.h>
 #include <winternl.h>
 #include <tlhelp32.h>
+#include <direct.h>
+#else
+#include <pthread.h>
+#include <mach-o/dyld.h>
+#include <spawn.h>
+#include <signal.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <limits.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <sys/time.h>
+#include <time.h>
+extern char **environ;
+#endif
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
-#include <direct.h>
+#include <stdint.h>
 #include <errno.h>
 
 /* Orca <-> Doubao ACP shim
@@ -15,7 +36,8 @@
  *    requests the shim answers Orca itself (valid configOptions payload) and
  *    forwards the equivalent set_mode to Doubao, swallowing its reply.
  *  - logs both directions to a "logs" folder beside the shim
- *  - resolves the Doubao CLI from %LOCALAPPDATA%\doubao_cli\app\current
+ *  - resolves the Doubao CLI from %LOCALAPPDATA%\doubao_cli\app\current on
+ *    Windows, or ~/Library/Application Support/doubao_cli/app/current on macOS
  *
  *  Watchdog (this revision): the CLI occasionally stops answering mid-turn and
  *  Orca would then sit on "sending" forever with no error. The shim now
@@ -28,6 +50,265 @@
  *  DOUBAO_ACP_WARN_MS / DOUBAO_ACP_ABORT_MS / DOUBAO_ACP_REQUEST_MS.
  */
 
+/* ---------- platform compatibility layer ----------
+ * Windows keeps its Win32 primitives; macOS/Linux use pthread + POSIX. The
+ * relay logic below talks only to this thin layer so both builds share one
+ * protocol implementation. */
+#if defined(_WIN32)
+typedef wchar_t path_char;
+typedef HANDLE plat_fd;
+typedef HANDLE plat_proc;
+typedef HANDLE plat_event;
+typedef CRITICAL_SECTION plat_lock_t;
+#define PATH_CAP MAX_PATH
+#define PATH_LIT(s) L##s
+#define PLAT_FD_INVALID NULL
+#define PLAT_PROC_INVALID NULL
+#define path_format _snwprintf
+#define THREAD_RET DWORD WINAPI
+#define THREAD_ARG LPVOID
+
+static void plat_lock_init(plat_lock_t *l) { InitializeCriticalSection(l); }
+static void plat_lock_enter(plat_lock_t *l) { EnterCriticalSection(l); }
+static void plat_lock_leave(plat_lock_t *l) { LeaveCriticalSection(l); }
+static int plat_last_error(void) { return (int)GetLastError(); }
+
+static ULONGLONG plat_now_ms(void) { return GetTickCount64(); }
+static void plat_sleep_ms(int ms) { Sleep((DWORD)ms); }
+
+static void plat_event_init(plat_event *e) { *e = CreateEventW(NULL, FALSE, FALSE, NULL); }
+static void plat_event_set(plat_event *e) { if (*e) SetEvent(*e); }
+static void plat_event_wait(plat_event *e, int ms) { if (*e) WaitForSingleObject(*e, (DWORD)ms); }
+
+static int fd_valid(plat_fd fd) { return fd != NULL; }
+static int read_fd(plat_fd fd, void *buf, int cap) {
+    DWORD n = 0;
+    if (!ReadFile(fd, buf, (DWORD)cap, &n, NULL)) return -1;
+    return (int)n;
+}
+static int write_all(plat_fd fd, const char *buf, size_t len) {
+    size_t off = 0;
+    while (off < len) {
+        DWORD w = 0;
+        if (!WriteFile(fd, buf + off, (DWORD)(len - off), &w, NULL)) return 0;
+        if (w == 0) return 0;
+        off += w;
+    }
+    return 1;
+}
+static plat_fd plat_stdin_fd(void) { return GetStdHandle(STD_INPUT_HANDLE); }
+static plat_fd plat_stdout_fd(void) { return GetStdHandle(STD_OUTPUT_HANDLE); }
+
+#else /* macOS / POSIX */
+
+typedef int32_t LONG;
+typedef uint64_t ULONGLONG;
+typedef uint32_t DWORD;
+typedef char path_char;
+typedef int plat_fd;
+typedef pid_t plat_proc;
+#define PATH_CAP PATH_MAX
+#define MAX_PATH PATH_MAX
+#define PATH_LIT(s) s
+#define PLAT_FD_INVALID (-1)
+#define PLAT_PROC_INVALID ((pid_t)0)
+#define path_format snprintf
+#define THREAD_RET void *
+#define THREAD_ARG void *
+
+typedef pthread_mutex_t plat_lock_t;
+
+/* Recursive on purpose: the full-log rotation path re-enters gLogLock. */
+static void plat_lock_init(plat_lock_t *l) {
+    pthread_mutexattr_t attr;
+    pthread_mutexattr_init(&attr);
+    pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_RECURSIVE);
+    pthread_mutex_init(l, &attr);
+    pthread_mutexattr_destroy(&attr);
+}
+static void plat_lock_enter(plat_lock_t *l) { pthread_mutex_lock(l); }
+static void plat_lock_leave(plat_lock_t *l) { pthread_mutex_unlock(l); }
+static int plat_last_error(void) { return errno; }
+
+/* Windows Interlocked* names keep the shared relay code single-source. */
+static LONG InterlockedExchange(volatile LONG *p, LONG v) { return __atomic_exchange_n(p, v, __ATOMIC_SEQ_CST); }
+static LONG InterlockedCompareExchange(volatile LONG *p, LONG exchange, LONG comparand) {
+    LONG expected = comparand;
+    __atomic_compare_exchange_n(p, &expected, exchange, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+    return expected;
+}
+static LONG InterlockedIncrement(volatile LONG *p) { return __atomic_add_fetch(p, 1, __ATOMIC_SEQ_CST); }
+static LONG InterlockedDecrement(volatile LONG *p) { return __atomic_sub_fetch(p, 1, __ATOMIC_SEQ_CST); }
+
+static ULONGLONG plat_now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (ULONGLONG)ts.tv_sec * 1000ULL + (ULONGLONG)(ts.tv_nsec / 1000000L);
+}
+static void plat_sleep_ms(int ms) {
+    struct timespec ts;
+    ts.tv_sec = ms / 1000;
+    ts.tv_nsec = (long)(ms % 1000) * 1000000L;
+    while (nanosleep(&ts, &ts) != 0 && errno == EINTR) { }
+}
+
+typedef struct {
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    int signaled;
+} plat_event;
+static void plat_event_init(plat_event *e) {
+    pthread_mutex_init(&e->mu, NULL);
+    pthread_cond_init(&e->cv, NULL);
+    e->signaled = 0;
+}
+/* Sticky flag: a SetEvent between the queue check and the wait is not lost. */
+static void plat_event_set(plat_event *e) {
+    pthread_mutex_lock(&e->mu);
+    e->signaled = 1;
+    pthread_cond_broadcast(&e->cv);
+    pthread_mutex_unlock(&e->mu);
+}
+static void plat_event_wait(plat_event *e, int ms) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_REALTIME, &ts) != 0) { plat_sleep_ms(ms); return; }
+    ts.tv_sec += ms / 1000;
+    ts.tv_nsec += (long)(ms % 1000) * 1000000L;
+    if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
+    pthread_mutex_lock(&e->mu);
+    while (!e->signaled) {
+        if (pthread_cond_timedwait(&e->cv, &e->mu, &ts) == ETIMEDOUT) break;
+    }
+    e->signaled = 0;
+    pthread_mutex_unlock(&e->mu);
+}
+
+static int fd_valid(plat_fd fd) { return fd >= 0; }
+static int read_fd(plat_fd fd, void *buf, int cap) {
+    for (;;) {
+        ssize_t n = read(fd, buf, (size_t)cap);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        return (int)n;
+    }
+}
+static int write_all(plat_fd fd, const char *buf, size_t len) {
+    size_t off = 0;
+    while (off < len) {
+        ssize_t n = write(fd, buf + off, len - off);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return 0;
+        }
+        if (n == 0) return 0;
+        off += (size_t)n;
+    }
+    return 1;
+}
+static plat_fd plat_stdin_fd(void) { return STDIN_FILENO; }
+static plat_fd plat_stdout_fd(void) { return STDOUT_FILENO; }
+
+/* Detached threads: the relay cannot join them, so count them instead and
+   give every thread up to a second to leave before the process exits. */
+static volatile LONG gThreadsActive = 0;
+typedef struct { THREAD_RET (*fn)(THREAD_ARG); } ThreadStart;
+static void *thread_trampoline(void *arg) {
+    ThreadStart *start = (ThreadStart *)arg;
+    THREAD_RET (*fn)(THREAD_ARG) = start->fn;
+    free(start);
+    InterlockedIncrement(&gThreadsActive);
+    fn(NULL);
+    InterlockedDecrement(&gThreadsActive);
+    return NULL;
+}
+static int start_thread(THREAD_RET (*fn)(THREAD_ARG)) {
+    ThreadStart *start = (ThreadStart *)malloc(sizeof(ThreadStart));
+    if (!start) return 0;
+    start->fn = fn;
+    pthread_t tid;
+    if (pthread_create(&tid, NULL, thread_trampoline, start) != 0) {
+        free(start);
+        return 0;
+    }
+    pthread_detach(tid);
+    return 1;
+}
+
+#endif
+
+/* ---------- path / stream / clock helpers ---------- */
+#if defined(_WIN32)
+static void join_path(path_char *out, size_t cap, const path_char *dir, const path_char *name) {
+    _snwprintf(out, cap, L"%s\\%s", dir, name);
+}
+static FILE *path_fopen(const path_char *path, const path_char *mode) { return _wfopen(path, mode); }
+static int path_file_size(const path_char *path, long long *size) {
+    WIN32_FILE_ATTRIBUTE_DATA fa;
+    if (!GetFileAttributesExW(path, GetFileExInfoStandard, &fa)) return 0;
+    *size = ((long long)fa.nFileSizeHigh << 32) | fa.nFileSizeLow;
+    return 1;
+}
+static int path_rename_replace(const path_char *from, const path_char *to) {
+    return MoveFileExW(from, to, MOVEFILE_REPLACE_EXISTING) ? 1 : 0;
+}
+static int path_delete(const path_char *path) { return DeleteFileW(path) ? 1 : 0; }
+static int path_mkdir_ok(const path_char *path) { return _wmkdir(path) == 0 || errno == EEXIST; }
+static int stream_seek(FILE *f, long long off, int whence) { return _fseeki64(f, off, whence) == 0; }
+static long long stream_tell(FILE *f) { return _ftelli64(f); }
+static void local_stamp(int *year, int *mon, int *day, int *hour, int *minute, int *second, int *milli) {
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+    *year = st.wYear; *mon = st.wMonth; *day = st.wDay;
+    *hour = st.wHour; *minute = st.wMinute; *second = st.wSecond; *milli = st.wMilliseconds;
+}
+#else
+static void join_path(path_char *out, size_t cap, const path_char *dir, const path_char *name) {
+    snprintf(out, cap, "%s/%s", dir, name);
+}
+static FILE *path_fopen(const path_char *path, const path_char *mode) { return fopen(path, mode); }
+static int path_file_size(const path_char *path, long long *size) {
+    struct stat st;
+    if (stat(path, &st) != 0) return 0;
+    *size = (long long)st.st_size;
+    return 1;
+}
+static int path_rename_replace(const path_char *from, const path_char *to) { return rename(from, to) == 0; }
+static int path_delete(const path_char *path) { return unlink(path) == 0; }
+static int path_mkdir_ok(const path_char *path) { return mkdir(path, 0755) == 0 || errno == EEXIST; }
+static int stream_seek(FILE *f, long long off, int whence) { return fseeko(f, (off_t)off, whence) == 0; }
+static long long stream_tell(FILE *f) { return (long long)ftello(f); }
+static void local_stamp(int *year, int *mon, int *day, int *hour, int *minute, int *second, int *milli) {
+    struct timeval tv;
+    struct tm tmv;
+    time_t sec;
+    gettimeofday(&tv, NULL);
+    sec = tv.tv_sec;
+    localtime_r(&sec, &tmv);
+    *year = tmv.tm_year + 1900; *mon = tmv.tm_mon + 1; *day = tmv.tm_mday;
+    *hour = tmv.tm_hour; *minute = tmv.tm_min; *second = tmv.tm_sec;
+    *milli = (int)(tv.tv_usec / 1000);
+}
+/* UTF-8 path of the running shim; falls back to argv[0] when dyld fails. */
+static int self_exe_path(char *out, size_t cap) {
+    char raw[PATH_MAX];
+    uint32_t size = (uint32_t)sizeof(raw);
+    if (_NSGetExecutablePath(raw, &size) != 0) return 0;
+    char resolved[PATH_MAX];
+    if (realpath(raw, resolved) != NULL) snprintf(out, cap, "%s", resolved);
+    else snprintf(out, cap, "%s", raw);
+    return 1;
+}
+/* gLastChildTick is written by reader threads and read by the watchdog. */
+static ULONGLONG tick_load(volatile ULONGLONG *p) { return __atomic_load_n(p, __ATOMIC_SEQ_CST); }
+static void tick_store(volatile ULONGLONG *p, ULONGLONG v) { __atomic_store_n(p, v, __ATOMIC_SEQ_CST); }
+#endif
+#if defined(_WIN32)
+static ULONGLONG tick_load(volatile ULONGLONG *p) { return *p; }
+static void tick_store(volatile ULONGLONG *p, ULONGLONG v) { *p = v; }
+#endif
+
 #define LINE_CAP (512 * 1024)
 #define QUEUE_CAP 512
 #define PENDING_CAP 128
@@ -39,8 +320,8 @@ static FILE *gLogIn, *gLogOut;
    only watchdog metadata goes to shim.log. When on, each traffic log is capped
    and rotated (current + one .1 archive) so it can never grow unbounded. */
 static int gFullLog = 0;
-static wchar_t gInPath[MAX_PATH * 2] = L"";
-static wchar_t gOutPath[MAX_PATH * 2] = L"";
+static path_char gInPath[PATH_CAP * 2] = {0};
+static path_char gOutPath[PATH_CAP * 2] = {0};
 #define LOG_CAP_BYTES (8 * 1024 * 1024)
 static char gConfigOptions[8192] = "[]";
 /* Model ids the CLI itself advertised. A bot can carry a model id from another
@@ -78,17 +359,23 @@ static char *gRecPrompt = NULL;
 #define REC_RETRY_ID "9960002"
 static int gSynthetic = 0;
 static volatile LONG gSyntheticConfigReply = 0;
-static wchar_t gLogDir[MAX_PATH] = L"";
+static path_char gLogDir[PATH_CAP] = {0};
 
 /* Effort value written by the panel (auto = leave it alone). Re-read before
    every prompt, so a change takes effect on the next turn. */
 static char gEffortFile[MAX_PATH] = "";
 
-static CRITICAL_SECTION gOutLock;   /* serialises writes to Orca's stdout */
-static CRITICAL_SECTION gLogLock;   /* serialises traffic-log writes + rotation */
-static CRITICAL_SECTION gStateLock; /* child handles, pending table, queue */
-static HANDLE gChildIn = NULL, gChildOut = NULL, gChildProc = NULL;
+static plat_lock_t gOutLock;   /* serialises writes to Orca's stdout */
+static plat_lock_t gLogLock;   /* serialises traffic-log writes + rotation */
+static plat_lock_t gStateLock; /* child handles, pending table, queue */
+static plat_fd gChildIn = PLAT_FD_INVALID, gChildOut = PLAT_FD_INVALID;
+static plat_proc gChildProc = PLAT_PROC_INVALID;
 static LONG gChildGen = 0;
+#if !defined(_WIN32)
+/* waitpid() must run once per pid: re-waiting a reaped pid can hit a reused pid. */
+static int gChildExited = 1;
+static int gChildExitCode = 0;
+#endif
 static volatile ULONGLONG gLastChildTick = 0;
 static volatile LONG gExit = 0;
 static int gRestarts = 0;
@@ -128,13 +415,73 @@ typedef struct QNode {
 } QNode;
 static QNode *gQHead = NULL, *gQTail = NULL;
 static int gQCount = 0;
-static HANDLE gQEvent = NULL;
+static plat_event gQEvent;
 
-static void join_path_w(wchar_t *out, size_t cap, const wchar_t *dir, const wchar_t *name) {
-    _snwprintf(out, cap, L"%s\\%s", dir, name);
+#if defined(_WIN32)
+static int child_alive(void) {
+    plat_proc proc;
+    plat_lock_enter(&gStateLock); proc = gChildProc; plat_lock_leave(&gStateLock);
+    return proc != PLAT_PROC_INVALID && WaitForSingleObject(proc, 0) != WAIT_OBJECT_0;
 }
+static int child_exit_status(int *code) {
+    plat_proc proc;
+    plat_lock_enter(&gStateLock); proc = gChildProc; plat_lock_leave(&gStateLock);
+    if (proc == PLAT_PROC_INVALID) return 0;
+    if (WaitForSingleObject(proc, 0) != WAIT_OBJECT_0) return 0;
+    DWORD c = 0;
+    if (!GetExitCodeProcess(proc, &c)) return 0;
+    if (code) *code = (int)c;
+    return 1;
+}
+static void child_invalidate(void) {
+    plat_lock_enter(&gStateLock);
+    gChildProc = PLAT_PROC_INVALID;
+    plat_lock_leave(&gStateLock);
+}
+#else
+/* Reap at most once: waitpid() on an already collected pid could target a
+   reused pid, and a later kill() would then hit an innocent process. */
+static void child_poll_locked(void) {
+    if (gChildExited || gChildProc == PLAT_PROC_INVALID) return;
+    int status = 0;
+    pid_t r = waitpid(gChildProc, &status, WNOHANG);
+    if (r == gChildProc) {
+        gChildExited = 1;
+        if (WIFEXITED(status)) gChildExitCode = WEXITSTATUS(status);
+        else if (WIFSIGNALED(status)) gChildExitCode = 128 + WTERMSIG(status);
+        else gChildExitCode = -1;
+    } else if (r < 0 && errno != EINTR) {
+        gChildExited = 1;
+        gChildExitCode = -1;
+    }
+}
+static int child_alive(void) {
+    int alive;
+    plat_lock_enter(&gStateLock);
+    child_poll_locked();
+    alive = !gChildExited && gChildProc != PLAT_PROC_INVALID;
+    plat_lock_leave(&gStateLock);
+    return alive;
+}
+static int child_exit_status(int *code) {
+    int exited;
+    plat_lock_enter(&gStateLock);
+    child_poll_locked();
+    exited = gChildExited && gChildProc != PLAT_PROC_INVALID;
+    if (exited && code) *code = gChildExitCode;
+    plat_lock_leave(&gStateLock);
+    return exited;
+}
+static void child_invalidate(void) {
+    plat_lock_enter(&gStateLock);
+    gChildExited = 1;
+    gChildProc = PLAT_PROC_INVALID;
+    plat_lock_leave(&gStateLock);
+}
+#endif
 
 static void init_log_dir(void) {
+#if defined(_WIN32)
     wchar_t exe[MAX_PATH];
     DWORD n = GetModuleFileNameW(NULL, exe, MAX_PATH);
     if (n > 0) {
@@ -142,7 +489,7 @@ static void init_log_dir(void) {
         if (slash) {
             *(slash + 1) = 0;
             _snwprintf(gLogDir, MAX_PATH, L"%slogs", exe);
-            if (_wmkdir(gLogDir) != 0 && errno != EEXIST) gLogDir[0] = 0;
+            if (!path_mkdir_ok(gLogDir)) gLogDir[0] = 0;
         }
     }
     if (gLogDir[0] == 0) {
@@ -150,49 +497,67 @@ static void init_log_dir(void) {
         DWORD m = GetTempPathW(MAX_PATH, tmp);
         if (m > 0) {
             _snwprintf(gLogDir, MAX_PATH, L"%sdoubao-acp", tmp);
-            if (_wmkdir(gLogDir) != 0 && errno != EEXIST) gLogDir[0] = 0;
+            if (!path_mkdir_ok(gLogDir)) gLogDir[0] = 0;
         }
     }
+#else
+    char exe[PATH_MAX];
+    if (self_exe_path(exe, sizeof(exe))) {
+        char *slash = strrchr(exe, '/');
+        if (slash) {
+            *(slash + 1) = 0;
+            snprintf(gLogDir, PATH_CAP, "%slogs", exe);
+            if (!path_mkdir_ok(gLogDir)) gLogDir[0] = 0;
+        }
+    }
+    if (gLogDir[0] == 0) {
+        const char *tmp = getenv("TMPDIR");
+        if (!tmp || !tmp[0]) tmp = "/tmp";
+        size_t len = strlen(tmp);
+        snprintf(gLogDir, PATH_CAP, "%s%sdoubao-acp", tmp, (len > 0 && tmp[len - 1] == '/') ? "" : "/");
+        if (!path_mkdir_ok(gLogDir)) gLogDir[0] = 0;
+    }
+#endif
 }
 
 /* Rotate path -> path.1 once it exceeds cap, so no log grows unbounded. */
-static int rotate_if_big(const wchar_t *path, long long cap) {
-    WIN32_FILE_ATTRIBUTE_DATA fa;
-    if (!GetFileAttributesExW(path, GetFileExInfoStandard, &fa)) return 0;
-    long long size = ((long long)fa.nFileSizeHigh << 32) | fa.nFileSizeLow;
-    if (size < cap) return 0;
-    wchar_t old[MAX_PATH * 2];
-    _snwprintf(old, MAX_PATH * 2, L"%s.1", path);
-    DeleteFileW(old);
-    MoveFileExW(path, old, MOVEFILE_REPLACE_EXISTING);
+static int rotate_if_big(const path_char *path, long long cap) {
+    long long size = 0;
+    if (!path_file_size(path, &size) || size < cap) return 0;
+    path_char old[PATH_CAP * 2];
+    path_format(old, PATH_CAP * 2, PATH_LIT("%s.1"), path);
+    path_delete(old);
+    path_rename_replace(path, old);
     return 1;
 }
 
-/* Reopen the opt-in traffic logs after rotation (called from the watchdog). */
+/* Reopen the opt-in traffic logs after rotation (called from the watchdog).
+   gLogLock is already held by the caller: do not re-enter it here. */
 static void cap_full_logs(void) {
     if (!gFullLog) return;
-    EnterCriticalSection(&gLogLock);
+    plat_lock_enter(&gLogLock);
     if (gInPath[0] && rotate_if_big(gInPath, LOG_CAP_BYTES)) {
-        EnterCriticalSection(&gLogLock); if (gLogIn) fclose(gLogIn);; LeaveCriticalSection(&gLogLock);
-        gLogIn = _wfopen(gInPath, L"ab");
+        if (gLogIn) fclose(gLogIn);
+        gLogIn = path_fopen(gInPath, PATH_LIT("ab"));
     }
     if (gOutPath[0] && rotate_if_big(gOutPath, LOG_CAP_BYTES)) {
-        EnterCriticalSection(&gLogLock); if (gLogOut) fclose(gLogOut);; LeaveCriticalSection(&gLogLock);
-        gLogOut = _wfopen(gOutPath, L"ab");
+        if (gLogOut) fclose(gLogOut);
+        gLogOut = path_fopen(gOutPath, PATH_LIT("ab"));
     }
-    LeaveCriticalSection(&gLogLock);
+    plat_lock_leave(&gLogLock);
 }
 
 static void note(const char *msg) {
     if (gLogDir[0] == 0) return;
-    wchar_t path[MAX_PATH];
-    join_path_w(path, MAX_PATH, gLogDir, L"shim.log");
+    path_char path[PATH_CAP];
+    join_path(path, PATH_CAP, gLogDir, PATH_LIT("shim.log"));
     rotate_if_big(path, LOG_CAP_BYTES);
-    FILE *f = _wfopen(path, L"ab");
+    FILE *f = path_fopen(path, PATH_LIT("ab"));
     if (!f) return;
-    SYSTEMTIME st; GetLocalTime(&st);
+    int year, mon, day, hour, minute, second, milli;
+    local_stamp(&year, &mon, &day, &hour, &minute, &second, &milli);
     fprintf(f, "%04d-%02d-%02d %02d:%02d:%02d.%03d  %s\n",
-            st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, st.wMilliseconds, msg);
+            year, mon, day, hour, minute, second, milli, msg);
     fclose(f);
 }
 
@@ -233,6 +598,7 @@ static int effort_rank(const char *value) {
 }
 
 static void init_effort_file(void) {
+#if defined(_WIN32)
     char exe[MAX_PATH];
     DWORD n = GetModuleFileNameA(NULL, exe, sizeof(exe));
     if (n == 0) return;
@@ -240,6 +606,14 @@ static void init_effort_file(void) {
     if (!slash) return;
     *(slash + 1) = 0;
     snprintf(gEffortFile, sizeof(gEffortFile), "%sdoubao-acp-effort.txt", exe);
+#else
+    char exe[PATH_MAX];
+    if (!self_exe_path(exe, sizeof(exe))) return;
+    char *slash = strrchr(exe, '/');
+    if (!slash) return;
+    *(slash + 1) = 0;
+    snprintf(gEffortFile, sizeof(gEffortFile), "%sdoubao-acp-effort.txt", exe);
+#endif
 }
 
 static void read_effort_file(char *out, size_t cap) {
@@ -330,7 +704,7 @@ static void apply_effort(void) {
     /* 等豆包把档位真正切过去再放 prompt，否则会被判 session busy */
     for (int i = 0; i < 150; i++) {
         if (InterlockedCompareExchange(&gSyntheticConfigReply, 1, 1) == 1) break;
-        Sleep(10);
+        plat_sleep_ms(10);
     }
     char msg[64];
     snprintf(msg, sizeof(msg), "effort -> %s", target);
@@ -396,7 +770,7 @@ static int model_known(const char *id) {
 
 static void model_req_add(const char *id, int kind) {
     if (!id || !id[0]) return;
-    EnterCriticalSection(&gStateLock);
+    plat_lock_enter(&gStateLock);
     for (int i = 0; i < MODEL_REQ_CAP; i++) {
         if (!gModelReq[i].id[0]) {
             snprintf(gModelReq[i].id, sizeof(gModelReq[i].id), "%s", id);
@@ -404,13 +778,13 @@ static void model_req_add(const char *id, int kind) {
             break;
         }
     }
-    LeaveCriticalSection(&gStateLock);
+    plat_lock_leave(&gStateLock);
 }
 
 static int model_req_take(const char *id) {
     int kind = 0;
     if (!id || !id[0]) return 0;
-    EnterCriticalSection(&gStateLock);
+    plat_lock_enter(&gStateLock);
     for (int i = 0; i < MODEL_REQ_CAP; i++) {
         if (gModelReq[i].id[0] && strcmp(gModelReq[i].id, id) == 0) {
             kind = gModelReq[i].kind;
@@ -418,7 +792,7 @@ static int model_req_take(const char *id) {
             break;
         }
     }
-    LeaveCriticalSection(&gStateLock);
+    plat_lock_leave(&gStateLock);
     return kind;
 }
 
@@ -438,11 +812,11 @@ static void json_escape(const char *in, char *out, size_t cap) {
 }
 
 static void out_line(const char *line) {
-    EnterCriticalSection(&gOutLock);
-    DWORD w = 0;
-    BOOL ok = WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), line, (DWORD)strlen(line), &w, NULL);
-    if (ok) ok = WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), "\n", 1, &w, NULL);
-    LeaveCriticalSection(&gOutLock);
+    plat_lock_enter(&gOutLock);
+    plat_fd out = plat_stdout_fd();
+    int ok = write_all(out, line, strlen(line));
+    if (ok) ok = write_all(out, "\n", 1);
+    plat_lock_leave(&gOutLock);
     if (!ok) {
         /* Orca closed the pipe: nothing left to serve. */
         if (InterlockedExchange(&gExit, 1) == 0) note("WATCHDOG orca pipe closed, exiting");
@@ -459,7 +833,7 @@ static void send_error(const char *id, const char *message) {
              "{\"jsonrpc\":\"2.0\",\"id\":%s,\"error\":{\"code\":-32603,\"message\":\"%s\"}}",
              id, esc);
     out_line(line);
-    EnterCriticalSection(&gLogLock); if (gLogOut) { fprintf(gLogOut, "[shim->orca] %s\n", line); fflush(gLogOut); }; LeaveCriticalSection(&gLogLock);
+    plat_lock_enter(&gLogLock); if (gLogOut) { fprintf(gLogOut, "[shim->orca] %s\n", line); fflush(gLogOut); }; plat_lock_leave(&gLogLock);
 }
 
 static void send_notice(const char *text) {
@@ -476,7 +850,7 @@ static void send_notice(const char *text) {
 /* ---------- pending requests ---------- */
 
 static void pending_add(const char *id, const char *method) {
-    EnterCriticalSection(&gStateLock);
+    plat_lock_enter(&gStateLock);
     int slot = -1;
     for (int i = 0; i < PENDING_CAP; i++) {
         if (!gPending[i].used) { slot = i; break; }
@@ -484,19 +858,19 @@ static void pending_add(const char *id, const char *method) {
     if (slot < 0) slot = 0; /* full: recycle oldest slot */
     gPending[slot].used = 1;
     gPending[slot].warned = 0;
-    gPending[slot].start = GetTickCount64();
+    gPending[slot].start = plat_now_ms();
     snprintf(gPending[slot].id, sizeof(gPending[slot].id), "%s", id);
     snprintf(gPending[slot].method, sizeof(gPending[slot].method), "%s", method ? method : "");
-    LeaveCriticalSection(&gStateLock);
+    plat_lock_leave(&gStateLock);
 }
 
 static void pending_done(const char *id) {
     if (!id || !id[0]) return;
-    EnterCriticalSection(&gStateLock);
+    plat_lock_enter(&gStateLock);
     for (int i = 0; i < PENDING_CAP; i++) {
         if (gPending[i].used && strcmp(gPending[i].id, id) == 0) { gPending[i].used = 0; break; }
     }
-    LeaveCriticalSection(&gStateLock);
+    plat_lock_leave(&gStateLock);
 }
 
 /* Last meaningful line the CLI wrote to its own stderr, so the error we hand
@@ -504,14 +878,14 @@ static void pending_done(const char *id) {
 static void cli_err_tail(char *out, size_t cap) {
     out[0] = 0;
     if (gLogDir[0] == 0) return;
-    wchar_t path[MAX_PATH];
-    join_path_w(path, MAX_PATH, gLogDir, L"doubao-acp.err.log");
-    FILE *f = _wfopen(path, L"rb");
+    path_char path[PATH_CAP];
+    join_path(path, PATH_CAP, gLogDir, PATH_LIT("doubao-acp.err.log"));
+    FILE *f = path_fopen(path, PATH_LIT("rb"));
     if (!f) return;
-    if (_fseeki64(f, 0, SEEK_END) != 0) { fclose(f); return; }
-    long long size = _ftelli64(f);
+    if (!stream_seek(f, 0, SEEK_END)) { fclose(f); return; }
+    long long size = stream_tell(f);
     long long from = size > 1200 ? size - 1200 : 0;
-    _fseeki64(f, from, SEEK_SET);
+    stream_seek(f, from, SEEK_SET);
     char buf[1300];
     size_t got = fread(buf, 1, sizeof(buf) - 1, f);
     fclose(f);
@@ -543,7 +917,7 @@ static void fail_all_pending(const char *message) {
     InterlockedExchange(&gToolBusy, 0);
     char ids[PENDING_CAP][64];
     int n = 0;
-    EnterCriticalSection(&gStateLock);
+    plat_lock_enter(&gStateLock);
     for (int i = 0; i < PENDING_CAP; i++) {
         if (gPending[i].used) {
             snprintf(ids[n], sizeof(ids[n]), "%s", gPending[i].id);
@@ -551,7 +925,7 @@ static void fail_all_pending(const char *message) {
             gPending[i].used = 0;
         }
     }
-    LeaveCriticalSection(&gStateLock);
+    plat_lock_leave(&gStateLock);
     for (int i = 0; i < n; i++) send_error(ids[i], message);
     if (n > 0) {
         char msg[128];
@@ -586,7 +960,7 @@ static void queue_push(const char *payload) {
     QNode *node = (QNode *)calloc(1, sizeof(QNode));
     if (!node) { free(copy); return; }
     node->line = copy;
-    EnterCriticalSection(&gStateLock);
+    plat_lock_enter(&gStateLock);
     if (gQCount >= QUEUE_CAP) {
         /* Nothing is draining: the CLI is wedged. Drop the oldest and say so. */
         QNode *old = gQHead;
@@ -602,8 +976,8 @@ static void queue_push(const char *payload) {
     if (gQTail) gQTail->next = node; else gQHead = node;
     gQTail = node;
     gQCount++;
-    LeaveCriticalSection(&gStateLock);
-    if (gQEvent) SetEvent(gQEvent);
+    plat_lock_leave(&gStateLock);
+    plat_event_set(&gQEvent);
 }
 
 static void enqueue_line(const char *payload) {
@@ -633,7 +1007,7 @@ static int handle_orca_line(char *line) {
                      "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"configOptions\":%s}}",
                      id[0] ? id : "1", gConfigOptions);
             out_line(reply);
-            EnterCriticalSection(&gLogLock); if (gLogOut) { fprintf(gLogOut, "[shim->orca] %s\n", reply); fflush(gLogOut); }; LeaveCriticalSection(&gLogLock);
+            plat_lock_enter(&gLogLock); if (gLogOut) { fprintf(gLogOut, "[shim->orca] %s\n", reply); fflush(gLogOut); }; plat_lock_leave(&gLogLock);
             if (id[0]) pending_done(id);
             snprintf(log, sizeof(log), "model '%.80s' is not a Doubao model, kept the current one", value);
             note(log);
@@ -651,7 +1025,7 @@ static int handle_orca_line(char *line) {
             snprintf(reply, sizeof(reply), "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{}}",
                      id[0] ? id : "1");
             out_line(reply);
-            EnterCriticalSection(&gLogLock); if (gLogOut) { fprintf(gLogOut, "[shim->orca] %s\n", reply); fflush(gLogOut); }; LeaveCriticalSection(&gLogLock);
+            plat_lock_enter(&gLogLock); if (gLogOut) { fprintf(gLogOut, "[shim->orca] %s\n", reply); fflush(gLogOut); }; plat_lock_leave(&gLogLock);
             if (id[0]) pending_done(id);
             snprintf(log, sizeof(log), "model '%.80s' is not a Doubao model, kept the current one", mid);
             note(log);
@@ -728,7 +1102,7 @@ static int handle_orca_line(char *line) {
            makes the very next prompt land as "session busy". */
         for (int i = 0; i < 200; i++) {
             if (InterlockedCompareExchange(&gSyntheticConfigReply, 1, 1) == 1) break;
-            Sleep(10);
+            plat_sleep_ms(10);
         }
 
         char replyConfig[9000];
@@ -753,8 +1127,8 @@ static int handle_orca_line(char *line) {
                  "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"configOptions\":%s}}",
                  id[0] ? id : "3", replyConfig);
         out_line(reply);
-        EnterCriticalSection(&gLogLock); if (gLogIn) fprintf(gLogIn, "[shim] %s\n", forward);; LeaveCriticalSection(&gLogLock);
-        EnterCriticalSection(&gLogLock); if (gLogOut) { fprintf(gLogOut, "[shim->orca] %s\n", reply); fflush(gLogOut); }; LeaveCriticalSection(&gLogLock);
+        plat_lock_enter(&gLogLock); if (gLogIn) fprintf(gLogIn, "[shim] %s\n", forward);; plat_lock_leave(&gLogLock);
+        plat_lock_enter(&gLogLock); if (gLogOut) { fprintf(gLogOut, "[shim->orca] %s\n", reply); fflush(gLogOut); }; plat_lock_leave(&gLogLock);
         /* Answered by the shim, not the CLI: drop the watchdog entry. */
         if (id[0]) pending_done(id);
         return 1;
@@ -795,6 +1169,7 @@ static int handle_orca_line(char *line) {
    before spawning: the shared service then carries no chat's identity at all.
    Host-routing variables (ORCA_USER_DATA_PATH, ORCA_CLI_COMMAND, ...) are
    host-level, not per-chat, and stay. */
+#if defined(_WIN32)
 static const wchar_t *kStripEnv[] = {
     L"ORCA_AGENT_SESSION_ID",
     L"ORCA_TERMINAL_HANDLE",
@@ -836,6 +1211,43 @@ static wchar_t *build_child_env(void) {
     }
     return out;
 }
+#else
+static const char *kStripEnv[] = {
+    "ORCA_AGENT_SESSION_ID",
+    "ORCA_TERMINAL_HANDLE",
+    "ORCA_BOT_TOOLS_TOKEN",
+    "ORCA_MCP_TOKEN",
+    "ORCA_AGENT_SESSION_SPAWN_TOKEN",
+    "ORCA_AGENT_SESSION_TOOL_TOKEN",
+};
+
+/* NULL-terminated copy of environ with the names above removed. The strings
+   themselves still point into environ, so only the array is freed. */
+static char **build_child_env(void) {
+    size_t count = 0;
+    for (char **e = environ; *e; e++) count++;
+    char **out = (char **)malloc((count + 1) * sizeof(char *));
+    if (!out) return NULL;
+    size_t used = 0;
+    int stripped = 0;
+    for (char **e = environ; *e; e++) {
+        int drop = 0;
+        for (size_t k = 0; k < sizeof(kStripEnv) / sizeof(kStripEnv[0]); k++) {
+            size_t n = strlen(kStripEnv[k]);
+            if (strncmp(*e, kStripEnv[k], n) == 0 && (*e)[n] == '=') { drop = 1; break; }
+        }
+        if (drop) { stripped++; continue; }
+        out[used++] = *e;
+    }
+    out[used] = NULL;
+    if (stripped) {
+        char msg[96];
+        snprintf(msg, sizeof(msg), "WATCHDOG stripped %d caller-identity env vars", stripped);
+        note(msg);
+    }
+    return out;
+}
+#endif
 
 /* ---------- shared service identity hygiene ---------- */
 /* Directory policy: the shim must not modify the vendor CLI bundle nor
@@ -847,6 +1259,7 @@ static wchar_t *build_child_env(void) {
    Per-session identity isolation still applies to OUR OWN child via
    build_child_env() above; we never touch other processes. */
 
+#if defined(_WIN32)
 static int spawn_child(int handshake) {
     SECURITY_ATTRIBUTES sa;
     ZeroMemory(&sa, sizeof(sa));
@@ -861,8 +1274,8 @@ static int spawn_child(int handshake) {
 
     HANDLE errlog = INVALID_HANDLE_VALUE;
     if (gLogDir[0] != 0) {
-        wchar_t errPath[MAX_PATH];
-        join_path_w(errPath, MAX_PATH, gLogDir, L"doubao-acp.err.log");
+        path_char errPath[PATH_CAP];
+        join_path(errPath, PATH_CAP, gLogDir, PATH_LIT("doubao-acp.err.log"));
         errlog = CreateFileW(errPath, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
                              &sa, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
     }
@@ -907,7 +1320,7 @@ static int spawn_child(int handshake) {
     if (errlog != INVALID_HANDLE_VALUE) CloseHandle(errlog);
     CloseHandle(pi.hThread);
 
-    EnterCriticalSection(&gStateLock);
+    plat_lock_enter(&gStateLock);
     /* Old handles stay open on purpose: a restarted child keeps its predecessor's
        handles valid, so a racing write fails cleanly instead of hitting a reused handle. */
     gChildIn = in_w;
@@ -916,7 +1329,7 @@ static int spawn_child(int handshake) {
     gChildReady = 0;
     InterlockedExchange(&gChildHandshaked, handshake ? 0 : 1);
     InterlockedIncrement(&gChildGen);
-    LeaveCriticalSection(&gStateLock);
+    plat_lock_leave(&gStateLock);
 
     if (handshake) {
         /* A restarted child has no session and no handshake. Initialize it here,
@@ -936,19 +1349,142 @@ static int spawn_child(int handshake) {
     /* gChildHandshaked stays 0 for a restarted child until its initialize reply
        lands; the writer waits on that, not on the handle being published. */
 
-    gLastChildTick = GetTickCount64();
-    gSpawnTick = gLastChildTick;
+    tick_store(&gLastChildTick, plat_now_ms());
+    gSpawnTick = tick_load(&gLastChildTick);
     /* Requests that were in flight in the old child will never be answered;
        keep their ids from colliding with this child's replies. */
-    EnterCriticalSection(&gStateLock);
+    plat_lock_enter(&gStateLock);
     memset(gModelReq, 0, sizeof(gModelReq));
-    LeaveCriticalSection(&gStateLock);
+    plat_lock_leave(&gStateLock);
     InterlockedExchange(&gBridgeDown, 0);
     char msg[96];
     snprintf(msg, sizeof(msg), "WATCHDOG child started pid=%lu", (unsigned long)pi.dwProcessId);
     note(msg);
     return 1;
 }
+#else /* POSIX */
+static int spawn_child(int handshake) {
+    int in_pair[2] = {-1, -1}, out_pair[2] = {-1, -1};
+    if (pipe(in_pair) != 0) { note("WATCHDOG pipe in failed"); return 0; }
+    if (pipe(out_pair) != 0) {
+        close(in_pair[0]); close(in_pair[1]);
+        note("WATCHDOG pipe out failed");
+        return 0;
+    }
+    /* Parent ends must not leak into the CLI. */
+    fcntl(in_pair[1], F_SETFD, FD_CLOEXEC);
+    fcntl(out_pair[0], F_SETFD, FD_CLOEXEC);
+
+    int errfd = -1;
+    if (gLogDir[0] != 0) {
+        path_char errPath[PATH_CAP];
+        join_path(errPath, PATH_CAP, gLogDir, PATH_LIT("doubao-acp.err.log"));
+        errfd = open(errPath, O_WRONLY | O_CREAT | O_APPEND, 0644);
+    }
+
+    /* Test hook: point at a patched CLI copy without touching the install. */
+    const char *envCli = getenv("DOUBAO_ACP_CLI_EXE");
+    char exePath[PATH_MAX];
+    if (envCli && envCli[0]) {
+        snprintf(exePath, sizeof(exePath), "%s", envCli);
+    } else {
+        const char *home = getenv("HOME");
+        snprintf(exePath, sizeof(exePath),
+                 "%s/Library/Application Support/doubao_cli/app/current/doubao", home ? home : "");
+    }
+    if (access(exePath, X_OK) != 0) {
+        char msg[PATH_MAX + 64];
+        snprintf(msg, sizeof(msg), "WATCHDOG doubao CLI is not executable: %s", exePath);
+        note(msg);
+        close(in_pair[0]); close(in_pair[1]); close(out_pair[0]); close(out_pair[1]);
+        if (errfd >= 0) close(errfd);
+        return 0;
+    }
+
+    /* argv is passed as an array: spaces in the install path need no quoting. */
+    char *argv[8];
+    int argc = 0;
+    argv[argc++] = exePath;
+    argv[argc++] = (char *)"acp";
+    argv[argc++] = (char *)"serve";
+    if (gModel[0] && strcmp(gModel, "-") != 0) {
+        argv[argc++] = (char *)"--model";
+        argv[argc++] = gModel;
+    }
+    argv[argc] = NULL;
+
+    char **childEnv = build_child_env();
+
+    posix_spawn_file_actions_t fa;
+    posix_spawn_file_actions_init(&fa);
+    posix_spawn_file_actions_adddup2(&fa, in_pair[0], STDIN_FILENO);
+    posix_spawn_file_actions_adddup2(&fa, out_pair[1], STDOUT_FILENO);
+    if (errfd >= 0) posix_spawn_file_actions_adddup2(&fa, errfd, STDERR_FILENO);
+    /* dup2 leaves the original pipe ends open in the child under their old
+       numbers; close them so a grandchild holding a write end cannot keep
+       pump_child from seeing EOF. The != checks keep 0/1/2 intact if a pipe
+       happened to land on one of those numbers. */
+    if (in_pair[0] != STDIN_FILENO) posix_spawn_file_actions_addclose(&fa, in_pair[0]);
+    if (out_pair[1] != STDOUT_FILENO) posix_spawn_file_actions_addclose(&fa, out_pair[1]);
+    if (errfd >= 0 && errfd != STDERR_FILENO) posix_spawn_file_actions_addclose(&fa, errfd);
+
+    pid_t pid = 0;
+    int rc = posix_spawn(&pid, exePath, &fa, NULL, argv, childEnv ? childEnv : environ);
+    posix_spawn_file_actions_destroy(&fa);
+    if (childEnv) free(childEnv);
+    if (rc != 0) {
+        char msg[128];
+        snprintf(msg, sizeof(msg), "WATCHDOG posix_spawn failed (%d)", rc);
+        note(msg);
+        close(in_pair[0]); close(in_pair[1]); close(out_pair[0]); close(out_pair[1]);
+        if (errfd >= 0) close(errfd);
+        return 0;
+    }
+    close(in_pair[0]);
+    close(out_pair[1]);
+    if (errfd >= 0) close(errfd);
+
+    plat_lock_enter(&gStateLock);
+    /* Publish the new write end BEFORE closing the old one: closing first lets
+       pipe() reuse that number for the new pair, and a racing writer would then
+       feed the fresh child a request meant for the dead one. The old read end is
+       closed by downstream() once its pump_child() returns. */
+    plat_fd oldIn = gChildIn;
+    gChildIn = in_pair[1];
+    gChildOut = out_pair[0];
+    gChildProc = pid;
+    gChildExited = 0;
+    gChildExitCode = 0;
+    gChildReady = 0;
+    InterlockedExchange(&gChildHandshaked, handshake ? 0 : 1);
+    InterlockedIncrement(&gChildGen);
+    plat_lock_leave(&gStateLock);
+    if (fd_valid(oldIn)) close(oldIn);
+
+    if (handshake) {
+        gSessionId[0] = 0;
+        InterlockedExchange(&gChildInitializing, 1);
+        static const char *init =
+            "{\"jsonrpc\":\"2.0\",\"id\":9980001,\"method\":\"initialize\",\"params\":"
+            "{\"protocolVersion\":1,\"clientCapabilities\":{\"fs\":{\"readTextFile\":false,"
+            "\"writeTextFile\":false},\"terminal\":false},\"clientInfo\":{\"name\":\"doubao-acp-shim\","
+            "\"version\":\"1\"}}}\n";
+        if (!write_all(in_pair[1], init, strlen(init))) note("WATCHDOG initialize write failed");
+    }
+    InterlockedExchange(&gChildReady, 1);
+
+    tick_store(&gLastChildTick, plat_now_ms());
+    gSpawnTick = tick_load(&gLastChildTick);
+    plat_lock_enter(&gStateLock);
+    memset(gModelReq, 0, sizeof(gModelReq));
+    plat_lock_leave(&gStateLock);
+    InterlockedExchange(&gBridgeDown, 0);
+    char msg[96];
+    snprintf(msg, sizeof(msg), "WATCHDOG child started pid=%ld", (long)pid);
+    note(msg);
+    return 1;
+}
+#endif
 
 static int restart_child(void) {
     LONG n = InterlockedIncrement(&gFastDeaths);
@@ -959,7 +1495,7 @@ static int restart_child(void) {
     snprintf(m, sizeof(m), "WATCHDOG restart backoff %lums (fast exits=%ld)", (unsigned long)backoff, (long)n);
     note(m);
     for (int attempt = 1; attempt <= RESTART_LIMIT; attempt++) {
-        Sleep(backoff);
+        plat_sleep_ms((int)backoff);
         if (InterlockedCompareExchange(&gExit, 1, 1) == 1) return 0;
         if (spawn_child(1)) {
             gRestarts++;
@@ -974,35 +1510,35 @@ static int restart_child(void) {
 
 /* ---------- threads ---------- */
 
-static DWORD WINAPI writer_thread(LPVOID arg) {
+static THREAD_RET writer_thread(THREAD_ARG arg) {
     (void)arg;
     QNode *held = NULL;
     ULONGLONG heldSince = 0;
     for (;;) {
         if (InterlockedCompareExchange(&gExit, 1, 1) == 1) break;
         if (!held) {
-            WaitForSingleObject(gQEvent, 300);
-            EnterCriticalSection(&gStateLock);
+            plat_event_wait(&gQEvent, 300);
+            plat_lock_enter(&gStateLock);
             if (gQHead) {
                 held = gQHead;
                 gQHead = held->next;
                 if (!gQHead) gQTail = NULL;
                 gQCount--;
             }
-            LeaveCriticalSection(&gStateLock);
+            plat_lock_leave(&gStateLock);
             if (!held) continue;
-            heldSince = GetTickCount64();
+            heldSince = plat_now_ms();
         }
 
-        HANDLE h, proc;
-        EnterCriticalSection(&gStateLock); h = gChildIn; proc = gChildProc; LeaveCriticalSection(&gStateLock);
-        int alive = proc && WaitForSingleObject(proc, 0) != WAIT_OBJECT_0;
-        if (!h || !alive || InterlockedCompareExchange(&gChildReady, 1, 1) != 1 ||
+        plat_fd h;
+        plat_lock_enter(&gStateLock); h = gChildIn; plat_lock_leave(&gStateLock);
+        int alive = child_alive();
+        if (!fd_valid(h) || !alive || InterlockedCompareExchange(&gChildReady, 1, 1) != 1 ||
             InterlockedCompareExchange(&gChildHandshaked, 1, 1) != 1) {
             /* The child is down or still handshaking after a restart. Hold this
                request (do not rotate the queue: that would reorder requests)
                and retry once the fresh child is ready for traffic. */
-            if (heldSince && GetTickCount64() - heldSince > 15000) {
+            if (heldSince && plat_now_ms() - heldSince > 15000) {
                 char rid[64], msg[160];
                 if (request_id(held->line, rid, sizeof(rid))) {
                     snprintf(msg, sizeof(msg),
@@ -1016,17 +1552,16 @@ static DWORD WINAPI writer_thread(LPVOID arg) {
                 heldSince = 0;
                 continue;
             }
-            Sleep(100);
+            plat_sleep_ms(100);
             continue;
         }
 
-        DWORD w = 0;
-        BOOL ok = WriteFile(h, held->line, (DWORD)strlen(held->line), &w, NULL);
+        int ok = write_all(h, held->line, strlen(held->line));
         if (!ok) {
-            DWORD err = GetLastError();
-            if (proc && WaitForSingleObject(proc, 0) == WAIT_OBJECT_0) {
+            int err = plat_last_error();
+            if (!child_alive()) {
                 /* Died mid-write: hold it and retry on the restarted child. */
-                Sleep(200);
+                plat_sleep_ms(200);
                 continue;
             }
             char msg[128];
@@ -1041,16 +1576,16 @@ static DWORD WINAPI writer_thread(LPVOID arg) {
     return 0;
 }
 
-static DWORD WINAPI upstream(LPVOID arg) {
+static THREAD_RET upstream(THREAD_ARG arg) {
     (void)arg;
     char *buf = (char *)malloc(65536);
     char *line = (char *)malloc(LINE_CAP);
     if (!buf || !line) return 0;
     size_t len = 0;
     int overflow = 0;
-    DWORD n = 0;
-    while (ReadFile(GetStdHandle(STD_INPUT_HANDLE), buf, 65536, &n, NULL) && n > 0) {
-        for (DWORD i = 0; i < n; i++) {
+    int n = 0;
+    while ((n = read_fd(plat_stdin_fd(), buf, 65536)) > 0) {
+        for (int i = 0; i < n; i++) {
             char c = buf[i];
             if (c == '\n') {
                 line[len] = 0;
@@ -1062,7 +1597,7 @@ static DWORD WINAPI upstream(LPVOID arg) {
                     len = 0;
                     continue;
                 }
-                EnterCriticalSection(&gLogLock); if (gLogIn) { fprintf(gLogIn, "%s\n", line); fflush(gLogIn); }; LeaveCriticalSection(&gLogLock);
+                plat_lock_enter(&gLogLock); if (gLogIn) { fprintf(gLogIn, "%s\n", line); fflush(gLogIn); }; plat_lock_leave(&gLogLock);
                 char id[64];
                 if (request_id(line, id, sizeof(id))) {
                     char method[80] = "";
@@ -1080,7 +1615,7 @@ static DWORD WINAPI upstream(LPVOID arg) {
     }
     if (len > 0 && !overflow) {
         line[len] = 0;
-        EnterCriticalSection(&gLogLock); if (gLogIn) { fprintf(gLogIn, "%s\n", line); fflush(gLogIn); }; LeaveCriticalSection(&gLogLock);
+        plat_lock_enter(&gLogLock); if (gLogIn) { fprintf(gLogIn, "%s\n", line); fflush(gLogIn); }; plat_lock_leave(&gLogLock);
         char id[64];
         if (request_id(line, id, sizeof(id))) {
             char method[80] = "";
@@ -1236,7 +1771,7 @@ static void recover_reset(void) {
 }
 
 static void handle_child_line(char *line) {
-    gLastChildTick = GetTickCount64();
+    tick_store(&gLastChildTick, plat_now_ms());
     char id[64];
     if (request_id(line, id, sizeof(id))) pending_done(id);
     /* Consume the tracked request kind once per reply (1/2 = model, 3 = delete). */
@@ -1250,7 +1785,7 @@ static void handle_child_line(char *line) {
                      "{\"jsonrpc\":\"2.0\",\"id\":%s,\"error\":{\"code\":-32002,\"message\":\"Resource not found\",\"data\":{\"sessionId\":\"%s\"}}}",
                      gRecOrcaId, gRecSid);
             out_line(err);
-            EnterCriticalSection(&gLogLock); if (gLogOut) { fprintf(gLogOut, "[shim->orca] %s\n", err); fflush(gLogOut); }; LeaveCriticalSection(&gLogLock);
+            plat_lock_enter(&gLogLock); if (gLogOut) { fprintf(gLogOut, "[shim->orca] %s\n", err); fflush(gLogOut); }; plat_lock_leave(&gLogLock);
             note("RECOVER reload failed; forwarded sessionNotFound");
             recover_reset();
             return;
@@ -1295,7 +1830,7 @@ static void handle_child_line(char *line) {
         char reply[128];
         snprintf(reply, sizeof(reply), "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{}}", id);
         out_line(reply);
-        EnterCriticalSection(&gLogLock); if (gLogOut) { fprintf(gLogOut, "[shim->orca] %s\n", reply); fflush(gLogOut); }; LeaveCriticalSection(&gLogLock);
+        plat_lock_enter(&gLogLock); if (gLogOut) { fprintf(gLogOut, "[shim->orca] %s\n", reply); fflush(gLogOut); }; plat_lock_leave(&gLogLock);
         note("CLI has no session/delete; shim answered {}");
         return;
     }
@@ -1313,7 +1848,7 @@ static void handle_child_line(char *line) {
             else
                 snprintf(reply, sizeof(reply), "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{}}", id);
             out_line(reply);
-            EnterCriticalSection(&gLogLock); if (gLogOut) { fprintf(gLogOut, "[shim->orca] %s\n", reply); fflush(gLogOut); }; LeaveCriticalSection(&gLogLock);
+            plat_lock_enter(&gLogLock); if (gLogOut) { fprintf(gLogOut, "[shim->orca] %s\n", reply); fflush(gLogOut); }; plat_lock_leave(&gLogLock);
             note("CLI rejected the model (Unknown model), kept the current one");
             return;
         }
@@ -1334,8 +1869,12 @@ static void handle_child_line(char *line) {
             /* ACP capability flags are empty objects in Orca's schema
                (z.object({_meta?})), so a boolean here makes Orca reject the
                whole initialize reply as "Invalid ACP response: initialize". */
-            static const char *ins = "\"delete\":{},";
             size_t at = (size_t)(sc - line) + strlen("\"sessionCapabilities\":{");
+            const char *after = line + at;
+            while (*after == ' ' || *after == '\t') after++;
+            /* An empty object needs no trailing comma, or the result is
+               {"delete":{},} and Orca rejects it as invalid JSON. */
+            const char *ins = (*after == '}') ? "\"delete\":{}" : "\"delete\":{},";
             size_t len = strlen(line), n = strlen(ins);
             if (len + n < LINE_CAP - 1) {
                 memmove(line + at + n, line + at, len - at + 1);
@@ -1373,7 +1912,7 @@ static void handle_child_line(char *line) {
                          "\"update\":{\"sessionUpdate\":\"config_option_update\",\"configOptions\":%s}}}",
                          gSessionId, gConfigOptions);
                 out_line(update);
-                EnterCriticalSection(&gLogLock); if (gLogOut) { fprintf(gLogOut, "[shim->orca] %s\n", update); fflush(gLogOut); }; LeaveCriticalSection(&gLogLock);
+                plat_lock_enter(&gLogLock); if (gLogOut) { fprintf(gLogOut, "[shim->orca] %s\n", update); fflush(gLogOut); }; plat_lock_leave(&gLogLock);
             }
         }
         return;
@@ -1396,7 +1935,7 @@ static void handle_child_line(char *line) {
                          "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"outcome\":{\"outcome\":\"selected\",\"optionId\":\"%s\"}}}",
                          rid, opt);
                 enqueue_line(reply);
-                EnterCriticalSection(&gLogLock); if (gLogOut) { fprintf(gLogOut, "[shim auto-allowed] %s\n", reply); fflush(gLogOut); }; LeaveCriticalSection(&gLogLock);
+                plat_lock_enter(&gLogLock); if (gLogOut) { fprintf(gLogOut, "[shim auto-allowed] %s\n", reply); fflush(gLogOut); }; plat_lock_leave(&gLogLock);
                 note("WATCHDOG auto-allowed permission request");
                 return;
             }
@@ -1409,20 +1948,20 @@ static void handle_child_line(char *line) {
     if (gSessionId[0] == 0) json_string(line, "sessionId", gSessionId, sizeof(gSessionId));
     ensure_auto_available(line);
     rewrite_mode(line);
-    EnterCriticalSection(&gLogLock); if (gLogOut) { fprintf(gLogOut, "%s\n", line); fflush(gLogOut); }; LeaveCriticalSection(&gLogLock);
+    plat_lock_enter(&gLogLock); if (gLogOut) { fprintf(gLogOut, "%s\n", line); fflush(gLogOut); }; plat_lock_leave(&gLogLock);
     out_line(line);
 }
 
-static void pump_child(HANDLE h) {
+static void pump_child(plat_fd h) {
     char *buf = (char *)malloc(65536);
     char *line = (char *)malloc(LINE_CAP);
     if (!buf || !line) return;
     size_t len = 0;
     int overflow = 0;
-    DWORD n = 0;
-    while (ReadFile(h, buf, 65536, &n, NULL) && n > 0) {
-        gLastChildTick = GetTickCount64();
-        for (DWORD i = 0; i < n; i++) {
+    int n = 0;
+    while ((n = read_fd(h, buf, 65536)) > 0) {
+        tick_store(&gLastChildTick, plat_now_ms());
+        for (int i = 0; i < n; i++) {
             char c = buf[i];
             if (c == '\n') {
                 line[len] = 0;
@@ -1445,39 +1984,63 @@ static void pump_child(HANDLE h) {
     free(line);
 }
 
-static DWORD WINAPI downstream(LPVOID arg) {
+static THREAD_RET downstream(THREAD_ARG arg) {
     (void)arg;
+#if !defined(_WIN32)
+    /* Read end used by the previous pump_child(). A watchdog restart can land
+       during the 500 ms sleep below, so the generation check alone would miss
+       it and the old read end would never be closed (one fd leaked per
+       restart). */
+    plat_fd last = PLAT_FD_INVALID;
+#endif
     for (;;) {
         if (InterlockedCompareExchange(&gExit, 1, 1) == 1) break;
-        HANDLE h;
+        plat_fd h;
         LONG gen;
-        EnterCriticalSection(&gStateLock); h = gChildOut; gen = gChildGen; LeaveCriticalSection(&gStateLock);
-        if (!h) { Sleep(200); continue; }
+        plat_lock_enter(&gStateLock); h = gChildOut; gen = gChildGen; plat_lock_leave(&gStateLock);
+#if !defined(_WIN32)
+        /* spawn_child() publishes the new read end before this thread notices;
+           the pump on the old one has returned, so it can be closed here
+           without a race. Windows keeps its handle semantics (old handles stay
+           open on purpose). */
+        if (fd_valid(last) && last != h) { close(last); last = PLAT_FD_INVALID; }
+#endif
+        if (!fd_valid(h)) { plat_sleep_ms(200); continue; }
         pump_child(h);
-        Sleep(300);
+#if !defined(_WIN32)
+        last = h;
+#endif
+        plat_sleep_ms(300);
         LONG nowGen;
-        EnterCriticalSection(&gStateLock); nowGen = gChildGen; LeaveCriticalSection(&gStateLock);
-        if (nowGen == gen) {
-            /* The watchdog is about to restart it; don't spin on a dead pipe. */
-            Sleep(500);
+        plat_lock_enter(&gStateLock); nowGen = gChildGen; plat_lock_leave(&gStateLock);
+        if (nowGen != gen) {
+#if !defined(_WIN32)
+            /* spawn_child() published a fresh read end; the pump on the old one
+               has returned, so this fd can be closed without a race. */
+            close(h);
+            last = PLAT_FD_INVALID;
+#endif
+            continue;
         }
+        /* The watchdog is about to restart it; don't spin on a dead pipe. */
+        plat_sleep_ms(500);
     }
+#if !defined(_WIN32)
+    if (fd_valid(last)) close(last);
+#endif
     return 0;
 }
 
-static DWORD WINAPI watchdog(LPVOID arg) {
+static THREAD_RET watchdog(THREAD_ARG arg) {
     (void)arg;
     for (;;) {
-        Sleep(500);
+        plat_sleep_ms(500);
         if (InterlockedCompareExchange(&gExit, 1, 1) == 1) return 0;
         cap_full_logs();
 
-        HANDLE proc;
-        EnterCriticalSection(&gStateLock); proc = gChildProc; LeaveCriticalSection(&gStateLock);
-        if (proc && WaitForSingleObject(proc, 0) == WAIT_OBJECT_0) {
-            DWORD code = 0;
-            GetExitCodeProcess(proc, &code);
-            ULONGLONG now0 = GetTickCount64();
+        int code = 0;
+        if (child_exit_status(&code)) {
+            ULONGLONG now0 = plat_now_ms();
             ULONGLONG life = now0 > gSpawnTick ? now0 - gSpawnTick : 0;
             char m[160];
             snprintf(m, sizeof(m), "WATCHDOG child exited code=%lu after %llums", (unsigned long)code,
@@ -1505,6 +2068,9 @@ static DWORD WINAPI watchdog(LPVOID arg) {
                 fail_all_pending(msg);
                 InterlockedExchange(&gBridgeDown, 1);
                 gBridgeRetryTick = now0;
+                /* Drop the dead handle/pid: otherwise every watchdog tick sees the
+                   same exit and the 60 s bridge-down retry below is never reached. */
+                child_invalidate();
                 continue;
             }
 
@@ -1517,7 +2083,7 @@ static DWORD WINAPI watchdog(LPVOID arg) {
         }
 
         if (InterlockedCompareExchange(&gBridgeDown, 1, 1) == 1) {
-            ULONGLONG now1 = GetTickCount64();
+            ULONGLONG now1 = plat_now_ms();
             if (now1 - gBridgeRetryTick > 60000) {
                 gBridgeRetryTick = now1;
                 note("WATCHDOG bridge-down retry");
@@ -1529,15 +2095,16 @@ static DWORD WINAPI watchdog(LPVOID arg) {
             continue;
         }
 
-        ULONGLONG now = GetTickCount64();
+        ULONGLONG now = plat_now_ms();
+        ULONGLONG lastTick = tick_load(&gLastChildTick);
         char warnIds[PENDING_CAP][64];
         char abortIds[PENDING_CAP][64];
         int warnN = 0, abortN = 0;
         unsigned long warnSec = gWarnMs / 1000;
-        EnterCriticalSection(&gStateLock);
+        plat_lock_enter(&gStateLock);
         for (int i = 0; i < PENDING_CAP; i++) {
             if (!gPending[i].used) continue;
-            ULONGLONG since = gPending[i].start > gLastChildTick ? gPending[i].start : gLastChildTick;
+            ULONGLONG since = gPending[i].start > lastTick ? gPending[i].start : lastTick;
             ULONGLONG idle = now > since ? now - since : 0;
             int isPrompt = strcmp(gPending[i].method, "session/prompt") == 0;
             /* A tool in flight explains the silence: give it twice the time. */
@@ -1557,7 +2124,7 @@ static DWORD WINAPI watchdog(LPVOID arg) {
                 gPending[i].used = 0;
             }
         }
-        LeaveCriticalSection(&gStateLock);
+        plat_lock_leave(&gStateLock);
 
         for (int i = 0; i < warnN; i++) {
             char msg[256];
@@ -1585,12 +2152,20 @@ static DWORD WINAPI watchdog(LPVOID arg) {
 
 static void load_watchdog_config(void) {
     char dir[MAX_PATH] = "";
+#if defined(_WIN32)
     char exe[MAX_PATH];
     DWORD n = GetModuleFileNameA(NULL, exe, sizeof(exe));
     if (n > 0) {
         char *slash = strrchr(exe, '\\');
         if (slash) { *slash = 0; snprintf(dir, sizeof(dir), "%s\\", exe); *slash = '\\'; }
     }
+#else
+    char exe[PATH_MAX];
+    if (self_exe_path(exe, sizeof(exe))) {
+        char *slash = strrchr(exe, '/');
+        if (slash) { *(slash + 1) = 0; snprintf(dir, sizeof(dir), "%s", exe); }
+    }
+#endif
     char path[MAX_PATH];
     if (dir[0]) {
         snprintf(path, sizeof(path), "%sdoubao-acp-watchdog.txt", dir);
@@ -1625,25 +2200,77 @@ static void load_watchdog_config(void) {
     if (gAbortMs && gAbortMs < gWarnMs) gAbortMs = gWarnMs * 2;
 }
 
+static void stop_child(void) {
+#if defined(_WIN32)
+    plat_proc proc;
+    plat_lock_enter(&gStateLock); proc = gChildProc; plat_lock_leave(&gStateLock);
+    if (proc != PLAT_PROC_INVALID) TerminateProcess(proc, 0);
+#else
+    plat_lock_enter(&gStateLock);
+    child_poll_locked();
+    pid_t pid = gChildExited ? 0 : gChildProc;
+    /* Signal while holding the lock: the watchdog cannot reap (and the OS
+       cannot reuse) this pid between the check and the kill. */
+    if (pid > 0) kill(pid, SIGTERM);
+    plat_lock_leave(&gStateLock);
+    if (pid <= 0) return;
+    for (int i = 0; i < 10; i++) {
+        plat_sleep_ms(50);
+        if (!child_alive()) return;
+    }
+    plat_lock_enter(&gStateLock);
+    child_poll_locked();
+    int still_ours = !gChildExited && gChildProc == pid;
+    if (still_ours) kill(pid, SIGKILL);
+    plat_lock_leave(&gStateLock);
+    if (!still_ours) return;
+    /* The child is a zombie we own until reaped, so its pid cannot be reused. */
+    int status = 0;
+    waitpid(pid, &status, 0);
+    plat_lock_enter(&gStateLock);
+    gChildExited = 1;
+    gChildExitCode = 0;
+    plat_lock_leave(&gStateLock);
+#endif
+}
+
 int main(int argc, char **argv) {
-    InitializeCriticalSection(&gOutLock);
-    InitializeCriticalSection(&gLogLock);
-    InitializeCriticalSection(&gStateLock);
+    plat_lock_init(&gOutLock);
+    plat_lock_init(&gLogLock);
+    plat_lock_init(&gStateLock);
+#if !defined(_WIN32)
+    /* Orca may close its end of the pipes at any time; a SIGPIPE must not kill
+       the shim before it can fail the pending requests. */
+    signal(SIGPIPE, SIG_IGN);
+#endif
     init_log_dir();
     init_effort_file();
+#if defined(_WIN32)
     note(GetCommandLineA());
+#else
+    char cmdline[1024];
+    size_t cmdlen = 0;
+    for (int i = 0; i < argc; i++) {
+        int w = snprintf(cmdline + cmdlen, sizeof(cmdline) - cmdlen, "%s%s", i ? " " : "", argv[i]);
+        if (w < 0) break;
+        cmdlen += (size_t)w;
+        if (cmdlen >= sizeof(cmdline)) { cmdlen = sizeof(cmdline) - 1; break; }
+    }
+    cmdline[cmdlen] = 0;
+    note(cmdline);
+#endif
     /* Full chat-traffic logging is opt-in and capped; default off (policy). */
     {
         const char *fl = getenv("DOUBAO_ACP_LOG_FULL");
         gFullLog = (fl && strcmp(fl, "1") == 0) ? 1 : 0;
     }
     if (gFullLog && gLogDir[0] != 0) {
-        join_path_w(gInPath, MAX_PATH * 2, gLogDir, L"acp-in.log");
-        join_path_w(gOutPath, MAX_PATH * 2, gLogDir, L"acp-out.log");
+        join_path(gInPath, PATH_CAP * 2, gLogDir, PATH_LIT("acp-in.log"));
+        join_path(gOutPath, PATH_CAP * 2, gLogDir, PATH_LIT("acp-out.log"));
         rotate_if_big(gInPath, LOG_CAP_BYTES);
         rotate_if_big(gOutPath, LOG_CAP_BYTES);
-        gLogIn = _wfopen(gInPath, L"ab");
-        gLogOut = _wfopen(gOutPath, L"ab");
+        gLogIn = path_fopen(gInPath, PATH_LIT("ab"));
+        gLogOut = path_fopen(gOutPath, PATH_LIT("ab"));
     }
 
     if (has_flag(argc, argv, "--version") || has_flag(argc, argv, "-v")) {
@@ -1663,32 +2290,44 @@ int main(int argc, char **argv) {
         note(msg);
     }
 
-    gQEvent = CreateEventW(NULL, FALSE, FALSE, NULL);
+    plat_event_init(&gQEvent);
     if (!spawn_child(0)) {
         note("WATCHDOG first spawn failed");
         return 127;
     }
     note("relay started");
 
+#if defined(_WIN32)
     HANDLE threads[3];
     threads[0] = CreateThread(NULL, 0, upstream, NULL, 0, NULL);
     threads[1] = CreateThread(NULL, 0, downstream, NULL, 0, NULL);
     threads[2] = CreateThread(NULL, 0, writer_thread, NULL, 0, NULL);
     HANDLE wd = CreateThread(NULL, 0, watchdog, NULL, 0, NULL);
+#else
+    int started = 1;
+    started &= start_thread(upstream);
+    started &= start_thread(downstream);
+    started &= start_thread(writer_thread);
+    started &= start_thread(watchdog);
+    if (!started) note("WATCHDOG thread start failed");
+#endif
 
-    while (InterlockedCompareExchange(&gExit, 1, 1) == 0) Sleep(200);
+    while (InterlockedCompareExchange(&gExit, 1, 1) == 0) plat_sleep_ms(200);
 
     /* Give a dying child a moment to flush, then leave. */
-    Sleep(200);
+    plat_sleep_ms(200);
     note("relay stopping");
     /* Orca's stdin closed: it is done with us, so fail whatever is still pending
        with a real message instead of letting the chat sit on "正在发送…". */
     fail_all_pending("Orca 已断开豆包桥接连接，本回合已中止；请重新发送。");
+#if defined(_WIN32)
     for (int i = 0; i < 3; i++) if (threads[i]) WaitForSingleObject(threads[i], 1000);
     if (wd) WaitForSingleObject(wd, 1000);
+#else
+    for (int waited = 0; waited < 1000 && InterlockedCompareExchange(&gThreadsActive, 0, 0) > 0; waited += 50)
+        plat_sleep_ms(50);
+#endif
 
-    HANDLE proc;
-    EnterCriticalSection(&gStateLock); proc = gChildProc; LeaveCriticalSection(&gStateLock);
-    if (proc) TerminateProcess(proc, 0);
+    stop_child();
     return 0;
 }
