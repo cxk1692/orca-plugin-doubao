@@ -502,6 +502,34 @@ async function buildUsage(force = false): Promise<DoubaoUsage> {
     const q = overview?.quota_balance_overview ?? {}
     const summaries = Array.isArray(q.summaries) ? q.summaries : []
     const topItems = Array.isArray(q.top_items) ? q.top_items : []
+    // Some accounts (personal subscription / standard plan) leave quota_balance_overview
+    // empty and send quotas as package_entitlement_groups[].entitlements[] instead.
+    const pkgEntitlements: any[] = []
+    for (const group of Array.isArray(overview?.package_entitlement_groups) ? overview.package_entitlement_groups : []) {
+      for (const item of Array.isArray(group?.entitlements) ? group.entitlements : []) pkgEntitlements.push(item)
+    }
+    if (topItems.length === 0) {
+      for (const item of pkgEntitlements) {
+        topItems.push({
+          display_name: item?.display?.title ?? item?.display?.product_name ?? '套餐',
+          total_amount: item?.total_amount,
+          used_amount: item?.used_amount,
+          used_percent: item?.total_used_percent,
+          end_time: item?.end_time
+        })
+      }
+    }
+    if (summaries.length === 0) {
+      for (const item of pkgEntitlements) {
+        const total = amount(item?.total_amount)
+        const used = amount(item?.used_amount)
+        summaries.push({
+          category: item?.is_gift ? 3 : 1,
+          remaining_amount: String(Math.max(0, total - used)),
+          title: String(item?.display?.title ?? '套餐')
+        })
+      }
+    }
     type QuotaBucket = { name: string; total: number; used: number; percent: number; endAt: number | null }
     const buckets: QuotaBucket[] = topItems.map((item: any) => ({
       name: String(item.display_name ?? item.title ?? 'Quota'),
@@ -513,8 +541,12 @@ async function buildUsage(force = false): Promise<DoubaoUsage> {
     const packageBucket: QuotaBucket | null =
       buckets.find((b: QuotaBucket) => b.name.includes('标准套餐')) ??
       buckets.reduce((best: QuotaBucket | null, b: QuotaBucket) => (!best || b.total > best.total ? b : best), null)
-    const packageRemaining = amount(summaries.find((s: any) => Number(s.category) === 1)?.remaining_amount)
-    const giftRemaining = amount(summaries.find((s: any) => Number(s.category) === 3)?.remaining_amount)
+    const packageRemaining = summaries
+      .filter((s: any) => Number(s.category) === 1)
+      .reduce((sum: number, s: any) => sum + amount(s.remaining_amount), 0)
+    const giftRemaining = summaries
+      .filter((s: any) => Number(s.category) === 3)
+      .reduce((sum: number, s: any) => sum + amount(s.remaining_amount), 0)
     const entries = timelineEntries
       .map((entry: any) => entry?.usage)
       .filter(Boolean)
@@ -565,7 +597,8 @@ async function buildUsage(force = false): Promise<DoubaoUsage> {
       officialUrl: USAGE_OFFICIAL_URL,
       officialPath: USAGE_OFFICIAL_PATH,
       quota: {
-        remaining: amount(q.total_remaining_amount),
+        // Accounts without total_remaining_amount report quota per package instead.
+        remaining: amount(q.total_remaining_amount) || packageRemaining + giftRemaining,
         packageRemaining,
         giftRemaining,
         packageTotal: packageBucket?.total ?? 0,
