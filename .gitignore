@@ -9,3 +9,4 @@ assets/doubao-acp-shim-*
 assets/doubao-login-qr-*.png
 __pycache__/
 .tmp-*/
+.ci-artifacts/

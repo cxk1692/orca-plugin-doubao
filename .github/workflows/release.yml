@@ -78,8 +78,15 @@ jobs:
           mkdir -p dist
           xcrun clang -O2 -pthread -Wall -Wextra -Werror -o dist/doubao-acp-shim shim/shim.c
           chmod 0755 dist/doubao-acp-shim
-      - name: Checksum
-        shell: bash
+      - name: Checksum (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $asset = "${{ matrix.asset }}"
+          $hash = (Get-FileHash "dist/$asset" -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $asset" | Set-Content "dist/$asset.sha256" -Encoding ascii
+      - name: Checksum (macOS)
+        if: runner.os == 'macOS'
         run: cd dist && shasum -a 256 "${{ matrix.asset }}" > "${{ matrix.asset }}.sha256"
       - uses: actions/upload-artifact@v4
         with:
