@@ -102,6 +102,12 @@ account switch clears cached usage before rendering the next account. This is a
 partial mitigation for issue #8 because the official CLI currently exposes no
 documented usage command.
 
+Some personal subscriptions leave `quota_balance_overview` empty and report
+quota as `package_entitlement_groups[].entitlements[]`. Version 0.4.1 derives
+package/gift buckets and remaining points from that shape instead of showing
+zero, and a successful response with no quota entries no longer renders a
+misleading 0/0 card (issue #9).
+
 ## Watchdog and privacy
 
 `shim.log` contains operational watchdog metadata. Full ACP traffic logging is
@@ -131,6 +137,15 @@ python3 tests/test_shim.py -v
 The tagged plugin source contains no binary or archive. CI builds and tests the
 Windows and macOS shims separately; the manual release workflow publishes both
 assets only after both jobs and their SHA-256 checks pass.
+
+## v0.4.1
+
+- Read quota from `package_entitlement_groups[].entitlements[]` when
+  `quota_balance_overview.top_items`/`summaries` are empty, including
+  thousands-separated amounts and gift entitlements (issue #9).
+- Fall back to package + gift remaining when `total_remaining_amount` is absent.
+- A successful quota response with no entries shows guidance and the official
+  page instead of a misleading 0/0 quota card.
 
 ## v0.4.0
 

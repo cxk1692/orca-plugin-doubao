@@ -403,28 +403,36 @@ export default function Panel() {
             ) : (
               <Stack gap="xs">
                 {u.state === 'empty' ? (
-                  <Text muted size="xs">官方查询成功，但没有返回套餐/额度条目；这不等同于“无套餐”，请在官方订阅与额度管理页确认。</Text>
-                ) : null}
-                <Row justify="between">
-                  <Text size="sm">剩余额度</Text>
-                  <Badge tone={u.quota.packageUsedPercent >= 95 ? 'danger' : u.quota.packageUsedPercent >= 80 ? 'warning' : 'success'}>
-                    {u.quota.remaining.toLocaleString()}
-                  </Badge>
-                </Row>
-                <Row justify="between">
-                  <Text size="sm">套餐</Text>
-                  <Text size="sm">
-                    {u.quota.packageUsed.toLocaleString()} / {u.quota.packageTotal.toLocaleString()}（{Math.round(u.quota.packageUsedPercent)}% 已用）
-                  </Text>
-                </Row>
-                <Row justify="between">
-                  <Text size="sm">赠送额度</Text>
-                  <Text size="sm">剩余 {u.quota.giftRemaining.toLocaleString()}</Text>
-                </Row>
-                <Row justify="between">
-                  <Text size="sm">套餐刷新</Text>
-                  <Text muted size="xs">{u.quota.resetAt ? new Date(u.quota.resetAt).toLocaleString('zh-CN') : '未知'}</Text>
-                </Row>
+                  <Stack gap="xs">
+                    <Text muted size="xs">官方查询成功，但没有返回套餐/额度条目；这不等同于“无套餐”，请在官方订阅与额度管理页确认。</Text>
+                    <Button variant="ghost" onPress={() => void openOfficialUsage()}>
+                      打开豆包官方页面
+                    </Button>
+                  </Stack>
+                ) : (
+                  <Stack gap="xs">
+                    <Row justify="between">
+                      <Text size="sm">剩余额度</Text>
+                      <Badge tone={u.quota.packageUsedPercent >= 95 ? 'danger' : u.quota.packageUsedPercent >= 80 ? 'warning' : 'success'}>
+                        {u.quota.remaining.toLocaleString()}
+                      </Badge>
+                    </Row>
+                    <Row justify="between">
+                      <Text size="sm">套餐</Text>
+                      <Text size="sm">
+                        {u.quota.packageUsed.toLocaleString()} / {u.quota.packageTotal.toLocaleString()}（{Math.round(u.quota.packageUsedPercent)}% 已用）
+                      </Text>
+                    </Row>
+                    <Row justify="between">
+                      <Text size="sm">赠送额度</Text>
+                      <Text size="sm">剩余 {u.quota.giftRemaining.toLocaleString()}</Text>
+                    </Row>
+                    <Row justify="between">
+                      <Text size="sm">套餐刷新</Text>
+                      <Text muted size="xs">{u.quota.resetAt ? new Date(u.quota.resetAt).toLocaleString('zh-CN') : '未知'}</Text>
+                    </Row>
+                  </Stack>
+                )}
                 <Row justify="between">
                   <Text size="sm">近 30 天消耗</Text>
                   <Text size="sm">
