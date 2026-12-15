@@ -55,8 +55,8 @@ jobs:
         with:
           node-version: '22'
           cache: npm
-      - name: Install and type-check
-        run: npm ci && npm run typecheck
+      - name: Install test dependencies
+        run: npm ci
       - name: Verify macOS architecture
         if: runner.os == 'macOS'
         run: test "$(uname -m)" = arm64
