@@ -42,7 +42,7 @@ jobs:
           - os: windows-latest
             artifact: windows
             asset: doubao-acp-shim.exe
-          - os: macos-14
+          - os: macos-15
             artifact: macos
             asset: doubao-acp-shim
     runs-on: ${{ matrix.os }}

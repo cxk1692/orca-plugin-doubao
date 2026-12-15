@@ -417,6 +417,23 @@ typedef struct QNode {
     char *line;
     struct QNode *next;
 } QNode;
+
+static void copy_bounded(char *dest, size_t cap, const char *source) {
+    if (!dest || cap == 0) return;
+    if (!source) source = "";
+    size_t len = strlen(source);
+    if (len >= cap) len = cap - 1;
+    memcpy(dest, source, len);
+    dest[len] = 0;
+}
+
+static int append_bounded(char *dest, size_t cap, const char *suffix) {
+    size_t used = strlen(dest);
+    size_t extra = strlen(suffix);
+    if (used >= cap || extra >= cap - used) return 0;
+    memcpy(dest + used, suffix, extra + 1);
+    return 1;
+}
 static QNode *gQHead = NULL, *gQTail = NULL;
 static int gQCount = 0;
 static plat_event gQEvent;
@@ -609,14 +626,16 @@ static void init_effort_file(void) {
     char *slash = strrchr(exe, '\\');
     if (!slash) return;
     *(slash + 1) = 0;
-    snprintf(gEffortFile, sizeof(gEffortFile), "%sdoubao-acp-effort.txt", exe);
+    copy_bounded(gEffortFile, sizeof(gEffortFile), exe);
+    if (!append_bounded(gEffortFile, sizeof(gEffortFile), "doubao-acp-effort.txt")) gEffortFile[0] = 0;
 #else
     char exe[PATH_MAX];
     if (!self_exe_path(exe, sizeof(exe))) return;
     char *slash = strrchr(exe, '/');
     if (!slash) return;
     *(slash + 1) = 0;
-    snprintf(gEffortFile, sizeof(gEffortFile), "%sdoubao-acp-effort.txt", exe);
+    copy_bounded(gEffortFile, sizeof(gEffortFile), exe);
+    if (!append_bounded(gEffortFile, sizeof(gEffortFile), "doubao-acp-effort.txt")) gEffortFile[0] = 0;
 #endif
 }
 
@@ -863,8 +882,8 @@ static void pending_add(const char *id, const char *method) {
     gPending[slot].used = 1;
     gPending[slot].warned = 0;
     gPending[slot].start = plat_now_ms();
-    snprintf(gPending[slot].id, sizeof(gPending[slot].id), "%s", id);
-    snprintf(gPending[slot].method, sizeof(gPending[slot].method), "%s", method ? method : "");
+    copy_bounded(gPending[slot].id, sizeof(gPending[slot].id), id);
+    copy_bounded(gPending[slot].method, sizeof(gPending[slot].method), method ? method : "");
     plat_lock_leave(&gStateLock);
 }
 
@@ -988,7 +1007,7 @@ static void fail_all_pending(const char *message) {
     plat_lock_enter(&gStateLock);
     for (int i = 0; i < PENDING_CAP; i++) {
         if (gPending[i].used) {
-            snprintf(ids[n], sizeof(ids[n]), "%s", gPending[i].id);
+            copy_bounded(ids[n], sizeof(ids[n]), gPending[i].id);
             n++;
             gPending[i].used = 0;
         }
@@ -1188,13 +1207,20 @@ static int handle_orca_line(char *line) {
             snprintf(replyConfig, sizeof(replyConfig), "%s,%s]", body, modeEntry);
         }
 
-        char reply[9000];
-        snprintf(reply, sizeof(reply),
+        const char *replyId = id[0] ? id : "3";
+        size_t replyCap = strlen(replyId) + strlen(replyConfig) + 64;
+        char *reply = (char *)malloc(replyCap);
+        if (!reply) {
+            send_error(replyId, "shim could not allocate a configuration response");
+            return 1;
+        }
+        snprintf(reply, replyCap,
                  "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"configOptions\":%s}}",
-                 id[0] ? id : "3", replyConfig);
+                 replyId, replyConfig);
         out_line(reply);
         plat_lock_enter(&gLogLock); if (gLogIn) fprintf(gLogIn, "[shim] %s\n", forward);; plat_lock_leave(&gLogLock);
         plat_lock_enter(&gLogLock); if (gLogOut) { fprintf(gLogOut, "[shim->orca] %s\n", reply); fflush(gLogOut); }; plat_lock_leave(&gLogLock);
+        free(reply);
         /* Answered by the shim, not the CLI: drop the watchdog entry. */
         if (id[0]) pending_done(id);
         return 1;
@@ -2210,13 +2236,13 @@ static THREAD_RET watchdog(THREAD_ARG arg) {
             if (toolBusy) warnAt *= 2;
             DWORD abortAt = isPrompt ? gAbortMs : (gReqMs * 2);
             if (!gPending[i].warned && idle >= warnAt) {
-                snprintf(warnIds[warnN], sizeof(warnIds[warnN]), "%s", gPending[i].id);
+                copy_bounded(warnIds[warnN], sizeof(warnIds[warnN]), gPending[i].id);
                 warnN++;
                 gPending[i].warned = 1;
                 warnSec = warnAt / 1000;
             }
             if (abortAt && idle >= abortAt) {
-                snprintf(abortIds[abortN], sizeof(abortIds[abortN]), "%s", gPending[i].id);
+                copy_bounded(abortIds[abortN], sizeof(abortIds[abortN]), gPending[i].id);
                 abortN++;
                 gPending[i].used = 0;
             }
@@ -2235,13 +2261,13 @@ static THREAD_RET watchdog(THREAD_ARG arg) {
                          (unsigned long)warnSec);
             send_notice(msg);
             char log[128];
-            snprintf(log, sizeof(log), "WATCHDOG no output for %lus on id=%s", warnSec, warnIds[i]);
+            snprintf(log, sizeof(log), "WATCHDOG no output for %lus on id=%.63s", warnSec, warnIds[i]);
             note(log);
         }
         for (int i = 0; i < abortN; i++) {
             send_error(abortIds[i], "豆包 CLI 无响应（超时），本回合已中止；请重试，或重新打开该对话。");
             char msg[128];
-            snprintf(msg, sizeof(msg), "WATCHDOG aborted stalled request id=%s", abortIds[i]);
+            snprintf(msg, sizeof(msg), "WATCHDOG aborted stalled request id=%.63s", abortIds[i]);
             note(msg);
         }
     }
@@ -2254,7 +2280,10 @@ static void load_watchdog_config(void) {
     DWORD n = GetModuleFileNameA(NULL, exe, sizeof(exe));
     if (n > 0) {
         char *slash = strrchr(exe, '\\');
-        if (slash) { *slash = 0; snprintf(dir, sizeof(dir), "%s\\", exe); *slash = '\\'; }
+        if (slash) {
+            *(slash + 1) = 0;
+            copy_bounded(dir, sizeof(dir), exe);
+        }
     }
 #else
     char exe[PATH_MAX];
