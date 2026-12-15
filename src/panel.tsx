@@ -1,7 +1,7 @@
 // Doubao ACP Bridge panel: status, one-click install/repair, rollback, logs.
 // No build step: Orca strips types and compiles JSX when the panel loads.
-import { atom, Badge, Box, Button, Card, Collapsible, Heading, plugin, read, Row, set, Spinner, Stack, Table, Text, type PanelContext } from 'orca'
-import type { DoubaoStatus, DoubaoUsage } from './protocol'
+import { atom, Badge, Box, Button, Card, Collapsible, Heading, Image, plugin, read, Row, set, shell, Spinner, Stack, Table, Text, type PanelContext } from 'orca'
+import type { DoubaoLoginState, DoubaoStatus, DoubaoUsage } from './protocol'
 
 const status = atom<DoubaoStatus | null>(null)
 const usage = atom<DoubaoUsage | null>(null)
@@ -11,6 +11,8 @@ const logs = atom<string>('')
 const confirmingRestore = atom<boolean>(false)
 const modelRange = atom<'today' | '30d'>('30d')
 const detailOpen = atom<boolean>(false)
+const login = atom<DoubaoLoginState | null>(null)
+const confirmingSwitch = atom<boolean>(false)
 
 function tone(ok: boolean): 'success' | 'danger' {
   return ok ? 'success' : 'danger'
@@ -33,6 +35,47 @@ async function refreshUsage(force = true, signal?: AbortSignal): Promise<void> {
     set(usage, await plugin.request('doubao.usage', { force }, signal ? { signal } : undefined))
   } catch (error) {
     if (signal?.aborted) return
+    set(message, error instanceof Error ? error.message : String(error))
+  }
+}
+
+async function loginAction(name: 'doubao.login.start' | 'doubao.login.cancel' | 'doubao.login.refresh'): Promise<void> {
+  set(busy, name)
+  try {
+    set(login, await plugin.request(name))
+    set(status, await plugin.request('doubao.status', { force: true }))
+  } catch (error) {
+    set(message, error instanceof Error ? error.message : String(error))
+  } finally {
+    set(busy, null)
+  }
+}
+
+async function switchAccount(): Promise<void> {
+  if (!read(confirmingSwitch)) {
+    set(confirmingSwitch, true)
+    set(message, '再点一次确认换号：官方 logout 会中断当前豆包 CLI 任务并退出当前账号；随后必须重新扫码。旧聊天不会迁移，请在成功后新建聊天。')
+    return
+  }
+  set(confirmingSwitch, false)
+  set(busy, 'switch')
+  try {
+    set(usage, null)
+    set(login, await plugin.request('doubao.account.switch', { confirmed: true }, { timeoutMs: 120_000 }))
+    set(status, await plugin.request('doubao.status', { force: true }))
+    set(usage, await plugin.request('doubao.usage', { force: true }))
+  } catch (error) {
+    set(message, `换号未完成：${error instanceof Error ? error.message : String(error)}。请点“登录 CLI”恢复登录。`)
+  } finally {
+    set(busy, null)
+  }
+}
+
+async function openOfficialUsage(): Promise<void> {
+  try {
+    const result = await shell.openExternal('https://www.doubao.com/chat/')
+    if (!result.opened) set(message, `未打开官方页面：${result.reason ?? '已取消'}`)
+  } catch (error) {
     set(message, error instanceof Error ? error.message : String(error))
   }
 }
@@ -303,8 +346,10 @@ function ModelPie({ models, label }: { models: DoubaoUsage['spend']['byModel']; 
 export function setup(ctx: PanelContext): void {
   ctx.subscriptions.push(plugin.on('doubao.changed', (payload) => set(status, payload)))
   ctx.subscriptions.push(plugin.on('doubao.usageChanged', (payload) => set(usage, payload)))
+  ctx.subscriptions.push(plugin.on('doubao.loginChanged', (payload) => set(login, payload)))
   void refresh(false)
   void refreshUsage(false)
+  void plugin.request('doubao.login.state').then((value) => set(login, value)).catch(() => undefined)
   // The worker caches usage for 5 minutes, so a one-minute tick keeps the
   // visible panel within one cache window without hitting the quota API on
   // every tick. Hidden panels are skipped.
@@ -324,6 +369,8 @@ export default function Panel() {
   const confirming = read(confirmingRestore)
   const mr = read(modelRange)
   const detail = read(detailOpen)
+  const loginInfo = read(login)
+  const switchConfirm = read(confirmingSwitch)
   const ready = s !== null && s.bridge.active && s.auth.state === 'ok'
 
   return (
@@ -343,12 +390,21 @@ export default function Panel() {
             ) : !u.ok ? (
               <Stack gap="xs">
                 <Text muted size="xs">{u.error}</Text>
-                <Button variant="ghost" icon="refresh" onPress={() => void refreshUsage(true)}>
-                  重试
-                </Button>
+                <Text muted size="xs">{u.officialPath}</Text>
+                <Row gap="xs" wrap>
+                  <Button variant="ghost" icon="refresh" onPress={() => void refreshUsage(true)}>
+                    重试
+                  </Button>
+                  <Button variant="ghost" onPress={() => void openOfficialUsage()}>
+                    打开豆包官方页面
+                  </Button>
+                </Row>
               </Stack>
             ) : (
               <Stack gap="xs">
+                {u.state === 'empty' ? (
+                  <Text muted size="xs">官方查询成功，但没有返回套餐/额度条目；这不等同于“无套餐”，请在官方订阅与额度管理页确认。</Text>
+                ) : null}
                 <Row justify="between">
                   <Text size="sm">剩余额度</Text>
                   <Badge tone={u.quota.packageUsedPercent >= 95 ? 'danger' : u.quota.packageUsedPercent >= 80 ? 'warning' : 'success'}>
@@ -431,6 +487,36 @@ export default function Panel() {
                 </Badge>
               </Row>
               <Text muted size="xs">{s.auth.detail}</Text>
+              {s.auth.userId ? <Text muted size="xs">当前用户 ID：{s.auth.userId}</Text> : null}
+              {loginInfo?.qrAsset ? (
+                <Stack gap="xs">
+                  <Image src={loginInfo.qrAsset} alt="豆包 CLI 登录二维码" size="md" fit="contain" rounded />
+                  <Text muted size="xs">{loginInfo.message}</Text>
+                </Stack>
+              ) : loginInfo ? <Text muted size="xs">{loginInfo.message}</Text> : null}
+              <Row gap="xs" wrap>
+                <Button
+                  variant="ghost"
+                  onPress={() => void loginAction('doubao.login.start')}
+                  disabled={b !== null || loginInfo?.state === 'starting' || loginInfo?.state === 'qr'}
+                >
+                  登录 CLI
+                </Button>
+                {loginInfo?.state === 'starting' || loginInfo?.state === 'qr' ? (
+                  <Button variant="ghost" tone="danger" onPress={() => void loginAction('doubao.login.cancel')} disabled={b !== null}>
+                    取消登录
+                  </Button>
+                ) : null}
+                {loginInfo?.state === 'expired' || loginInfo?.state === 'failed' ? (
+                  <Button variant="ghost" icon="refresh" onPress={() => void loginAction('doubao.login.refresh')} disabled={b !== null}>
+                    刷新二维码
+                  </Button>
+                ) : null}
+                <Button variant="ghost" tone={switchConfirm ? 'danger' : undefined} onPress={() => void switchAccount()} disabled={b !== null}>
+                  {switchConfirm ? '确认退出并换号' : '引导换号'}
+                </Button>
+              </Row>
+              <Text muted size="xs">换号仍需重新扫码；插件不保存、复制或导出登录凭据。取消登录不会退出一个已登录账号。</Text>
             </Stack>
           </Card>
 

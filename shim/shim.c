@@ -388,6 +388,9 @@ static ULONGLONG gBridgeRetryTick = 0;
 static volatile LONG gChildInitializing = 0;
 static volatile LONG gChildReady = 0;
 static volatile LONG gChildHandshaked = 0;
+/* Byte offset where the current child's stderr begins. Model-fallback checks
+   must not mistake a stale error from an older process for this launch. */
+static long long gSpawnErrOffset = 0;
 /* Warn only by default: a long-running tool (a build, a test run) is silent on
    stdout too, and the shim cannot tell that apart from a hang, so it must not
    kill the turn on its own. abort=0 disables the kill; set abort=NNN to re-enable. */
@@ -395,10 +398,11 @@ static DWORD gWarnMs = 180000, gAbortMs = 0, gReqMs = 30000;
 /* Tool calls in flight. While > 0 the CLI is legitimately quiet, so the warn
    threshold is doubled instead of firing at the plain idle time. */
 static volatile LONG gToolBusy = 0;
-/* Model the CLI is started with. Doubao's own default is GLM 5.4, while the
-   Kimi slot is priced and labelled as DeepSeek, so pin it; override with
-   doubao-acp-model.txt next to the exe ("-" = leave Doubao's default). */
-static char gModel[80] = "person-deepseek-v4-1-flash-261017";
+/* Do not pin an account-specific model id: model ids differ by account and a
+   stale id makes the CLI exit before ACP initialize. A model file or env var
+   remains an explicit override; "-" leaves selection to Doubao. */
+static char gModel[80] = "";
+static volatile LONG gModelFallbackTried = 0;
 
 typedef struct {
     char id[64];
@@ -913,6 +917,70 @@ static void cli_err_tail(char *out, size_t cap) {
     out[i] = 0;
 }
 
+/* Like cli_err_tail(), but only inspect bytes written by the current child. */
+static void current_cli_err_tail(char *out, size_t cap) {
+    out[0] = 0;
+    if (gLogDir[0] == 0) return;
+    path_char path[PATH_CAP];
+    join_path(path, PATH_CAP, gLogDir, PATH_LIT("doubao-acp.err.log"));
+    FILE *f = path_fopen(path, PATH_LIT("rb"));
+    if (!f) return;
+    if (!stream_seek(f, 0, SEEK_END)) { fclose(f); return; }
+    long long size = stream_tell(f);
+    if (size <= gSpawnErrOffset) { fclose(f); return; }
+    long long from = gSpawnErrOffset;
+    if (size - from > 1200) from = size - 1200;
+    if (!stream_seek(f, from, SEEK_SET)) { fclose(f); return; }
+    char buf[1300];
+    size_t got = fread(buf, 1, sizeof(buf) - 1, f);
+    fclose(f);
+    buf[got] = 0;
+    char *best = NULL;
+    for (char *s = buf; s && *s; ) {
+        char *nl = strchr(s, '\n');
+        if (nl) *nl = 0;
+        char *p = s;
+        while (*p == ' ' || *p == '\t' || *p == '\r') p++;
+        if (*p) best = p;
+        if (!nl) break;
+        s = nl + 1;
+    }
+    if (!best) return;
+    size_t i = 0;
+    for (char *p = best; *p && i < cap - 1 && i < 300; p++) {
+        unsigned char ch = (unsigned char)*p;
+        if (ch == '\r' || ch == '\n') continue;
+        if (ch < 0x20) { out[i++] = ' '; continue; }
+        out[i++] = (char)ch;
+    }
+    out[i] = 0;
+}
+
+static int current_child_rejected_model(void) {
+    char why[384];
+    current_cli_err_tail(why, sizeof(why));
+    if (!why[0]) return 0;
+    return strstr(why, "--model") != NULL ||
+           strstr(why, "不支持此模型") != NULL ||
+           strstr(why, "Unknown model") != NULL ||
+           strstr(why, "unknown model") != NULL ||
+           strstr(why, "unsupported model") != NULL ||
+           strstr(why, "Invalid model") != NULL ||
+           strstr(why, "invalid model") != NULL;
+}
+
+static void disable_rejected_model(void) {
+    char model[sizeof(gModel)];
+    snprintf(model, sizeof(model), "%s", gModel);
+    gModel[0] = 0;
+    InterlockedExchange(&gModelFallbackTried, 1);
+    char msg[220];
+    snprintf(msg, sizeof(msg),
+             "WATCHDOG configured model rejected (%s); retrying once without --model",
+             model[0] ? model : "unknown");
+    note(msg);
+}
+
 static void fail_all_pending(const char *message) {
     InterlockedExchange(&gToolBusy, 0);
     char ids[PENDING_CAP][64];
@@ -1035,11 +1103,9 @@ static int handle_orca_line(char *line) {
         return 0;
     }
     if (strstr(line, "\"method\":\"session/delete\"")) {
-        /* Forward to the CLI. A patched CLI implements session/delete for real
-           (drops the cloud conversation + local acp:* keys). An unpatched CLI
-           answers -32601; handle_child_line then falls back to {} so Orca's
-           model-catalog probe still works. Either way we advertise delete in
-           initialize. */
+        /* Forward to the official CLI. Current releases answer -32601;
+           handle_child_line then falls back to {} so Orca's model-catalog
+           probe still works without modifying the vendor installation. */
         char id[64] = "", sid[128] = "";
         request_id(line, id, sizeof(id));
         json_string(line, "sessionId", sid, sizeof(sid));
@@ -1253,9 +1319,8 @@ static char **build_child_env(void) {
 /* Directory policy: the shim must not modify the vendor CLI bundle nor
    terminate unrelated doubao.exe processes. The former auto-patch of
    entry-cli-router/main.js and the polluted-service replacement were removed.
-   session/delete is forwarded and falls back to {} on -32601 (unpatched CLI);
-   real deletion is an explicit, backed-up user action via
-   tools/patch-doubao-cli-session-delete.js + tools/restore-doubao-cli.js.
+   session/delete is forwarded and falls back to {} on -32601. The plugin does
+   not patch the vendor CLI to add unsupported behavior.
    Per-session identity isolation still applies to OUR OWN child via
    build_child_env() above; we never touch other processes. */
 
@@ -1268,7 +1333,11 @@ static int spawn_child(int handshake) {
 
     HANDLE in_r = NULL, in_w = NULL, out_r = NULL, out_w = NULL;
     if (!CreatePipe(&in_r, &in_w, &sa, 0)) { note("WATCHDOG pipe in failed"); return 0; }
-    if (!CreatePipe(&out_r, &out_w, &sa, 0)) { note("WATCHDOG pipe out failed"); return 0; }
+    if (!CreatePipe(&out_r, &out_w, &sa, 0)) {
+        CloseHandle(in_r); CloseHandle(in_w);
+        note("WATCHDOG pipe out failed");
+        return 0;
+    }
     SetHandleInformation(in_w, HANDLE_FLAG_INHERIT, 0);
     SetHandleInformation(out_r, HANDLE_FLAG_INHERIT, 0);
 
@@ -1276,13 +1345,19 @@ static int spawn_child(int handshake) {
     if (gLogDir[0] != 0) {
         path_char errPath[PATH_CAP];
         join_path(errPath, PATH_CAP, gLogDir, PATH_LIT("doubao-acp.err.log"));
+        long long size = 0;
+        gSpawnErrOffset = path_file_size(errPath, &size) ? size : 0;
         errlog = CreateFileW(errPath, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
                              &sa, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    } else {
+        gSpawnErrOffset = 0;
     }
 
     wchar_t localAppData[MAX_PATH];
     if (GetEnvironmentVariableW(L"LOCALAPPDATA", localAppData, MAX_PATH) == 0) {
         note("WATCHDOG LOCALAPPDATA is not set");
+        CloseHandle(in_r); CloseHandle(in_w); CloseHandle(out_r); CloseHandle(out_w);
+        if (errlog != INVALID_HANDLE_VALUE) CloseHandle(errlog);
         return 0;
     }
     /* Test hook: point at a patched CLI copy without touching the install. */
@@ -1312,6 +1387,8 @@ static int spawn_child(int handshake) {
                         childEnv, NULL, &si, &pi)) {
         note("WATCHDOG CreateProcess failed");
         if (childEnv) free(childEnv);
+        CloseHandle(in_r); CloseHandle(in_w); CloseHandle(out_r); CloseHandle(out_w);
+        if (errlog != INVALID_HANDLE_VALUE) CloseHandle(errlog);
         return 0;
     }
     if (childEnv) free(childEnv);
@@ -1379,7 +1456,11 @@ static int spawn_child(int handshake) {
     if (gLogDir[0] != 0) {
         path_char errPath[PATH_CAP];
         join_path(errPath, PATH_CAP, gLogDir, PATH_LIT("doubao-acp.err.log"));
+        long long size = 0;
+        gSpawnErrOffset = path_file_size(errPath, &size) ? size : 0;
         errfd = open(errPath, O_WRONLY | O_CREAT | O_APPEND, 0644);
+    } else {
+        gSpawnErrOffset = 0;
     }
 
     /* Test hook: point at a patched CLI copy without touching the install. */
@@ -2048,6 +2129,22 @@ static THREAD_RET watchdog(THREAD_ARG arg) {
             note(m);
             if (life > 20000) InterlockedExchange(&gFastDeaths, 0);
 
+            /* A model override can become invalid after switching accounts or
+               when a provider removes an id. Retry exactly once without it;
+               future requests then use the CLI's account-local default. */
+            if (life <= 20000 && gModel[0] && strcmp(gModel, "-") != 0 &&
+                InterlockedCompareExchange(&gModelFallbackTried, 0, 0) == 0 &&
+                current_child_rejected_model()) {
+                disable_rejected_model();
+                fail_all_pending("配置的豆包模型在当前账号不可用；桥接已去掉 --model 自动重启，请重新发送本条消息。");
+                child_invalidate();
+                if (spawn_child(1)) {
+                    note("WATCHDOG model fallback child restarted");
+                    continue;
+                }
+                note("WATCHDOG model fallback restart failed");
+            }
+
             if (InterlockedCompareExchange(&gFastDeaths, 1, 1) >= FAST_DEATH_LIMIT) {
                 /* It dies within seconds every time: restarting in a loop would only
                    spin the CLI and leave Orca waiting. Report it and stop trying. */
@@ -2294,6 +2391,26 @@ int main(int argc, char **argv) {
     if (!spawn_child(0)) {
         note("WATCHDOG first spawn failed");
         return 127;
+    }
+    /* Catch the common invalid-model failure before consuming Orca's first
+       initialize request. A valid CLI remains alive through this short grace
+       window; an invalid --model exits immediately with a diagnostic. */
+    if (gModel[0] && strcmp(gModel, "-") != 0) {
+        for (int waited = 0; waited < 1000; waited += 50) {
+            int code = 0;
+            if (child_exit_status(&code)) {
+                if (current_child_rejected_model()) {
+                    disable_rejected_model();
+                    child_invalidate();
+                    if (!spawn_child(0)) {
+                        note("WATCHDOG initial model fallback spawn failed");
+                        return 127;
+                    }
+                }
+                break;
+            }
+            plat_sleep_ms(50);
+        }
     }
     note("relay started");
 

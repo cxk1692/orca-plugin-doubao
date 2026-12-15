@@ -20,7 +20,7 @@ The shim:
 - drops the stale config-option update after a synthetic mode reply, so the mode entry is not erased;
 - ignores the extra argv Orca passes (`acp`, `--dangerously-skip-permissions`) because Doubao rejects unknown arguments;
 - answers Orca's pre-launch `--version` probes with `kimi, version 2.5.1` (Orca's Kimi chat requires >= 2.5.0);
-- writes `shim.log`, `acp-in.log`, `acp-out.log` and `doubao-acp.err.log` next to itself.
+- writes watchdog and CLI stderr logs next to itself; full `acp-in.log` / `acp-out.log` traffic is opt-in with `DOUBAO_ACP_LOG_FULL=1`.
 
 ## Build
 
@@ -65,10 +65,10 @@ in order: `doubao-acp-watchdog.txt` next to the shim (`warn=120000` style), then
 the env vars `DOUBAO_ACP_WARN_MS`, `DOUBAO_ACP_ABORT_MS`, `DOUBAO_ACP_REQUEST_MS`.
 Values below 5000 are ignored; if `abort < warn`, `abort` becomes `warn * 2`.
 
-### Warn-only by default, and a pinned model
+### Warn-only by default, and an account-neutral model default
 
 - `abort` now defaults to **0 (off)**: the shim only posts a hint into the chat and never kills a turn. Set `abort=240000` in `doubao-acp-watchdog.txt` (or `DOUBAO_ACP_ABORT_MS`) to turn the kill back on. `warn` defaults to 180 s, and doubles to 360 s while a tool call is still running, because a build or a long command is silent on stdout too.
-- The CLI is started with `--model person-deepseek-v4-1-flash-261017` (DeepSeek V4.1 Flash). Doubao's own default is GLM 5.4 (`doubao model list --json`, `is_default: true`), which every Kimi-slot session silently fell back to. Override with `doubao-acp-model.txt` next to the exe (one line: a model id, or `-` to keep Doubao's default) or `DOUBAO_ACP_MODEL`.
+- By default the shim does not pass `--model`; the signed-in account chooses its own CLI default. Override with `doubao-acp-model.txt` next to the executable (one model id/name, or `-` for the CLI default) or `DOUBAO_ACP_MODEL`. If an explicit model is rejected after an account or plan change, the shim retries once without `--model` and records the fallback in `shim.log`.
 
 ### Model list in Orca ("聊天默认" / bot model picker)
 
