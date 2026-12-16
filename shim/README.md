@@ -25,22 +25,31 @@ The shim:
 ## Build
 
 ```powershell
-# Windows (MinGW-w64)
-gcc -O2 -o ..\assets\doubao-acp-shim.exe shim.c -lntdll
+# Windows (MinGW-w64), from this directory
+$shimOut = Join-Path $env:TEMP 'doubao-acp-shim.exe'
+gcc -O2 -o $shimOut shim.c -lntdll
 ```
 
 ```bash
-# macOS
-xcrun clang -O2 -pthread -o ../assets/doubao-acp-shim shim.c
+# macOS, from this directory
+shim_out="${TMPDIR:-/tmp}/doubao-acp-shim"
+xcrun clang -O2 -pthread -o "$shim_out" shim.c
 ```
 
-The built binary is git-ignored; `shim.c` is committed so the binary can be audited and rebuilt. The plugin uses a local asset when present, otherwise it downloads the pinned Windows release or compiles the source on macOS.
+Never build into an installed plugin's `assets/` directory: that changes its
+content hash and Orca correctly refuses to load it. `shim.c` is committed so
+the binary can be audited and rebuilt. The plugin uses a local asset in a source
+checkout when present, otherwise it downloads a source-pinned release asset or
+compiles the source on macOS.
 
 ## Notes
 
 - `shim.c` has one `#if defined(_WIN32) ... #else ... #endif` platform layer: Win32 `CreateProcessW` / named pipes / `CRITICAL_SECTION` / `Interlocked*` on Windows, `posix_spawn` / `pipe` / recursive `pthread_mutex` / `__atomic_*` on macOS. The relay logic is shared.
 - `argv[0]` is the shim itself. It resolves the CLI from `%LOCALAPPDATA%\doubao_cli\app\current\doubao.exe` on Windows, or `~/Library/Application Support/doubao_cli/app/current/doubao` on macOS; `DOUBAO_ACP_CLI_EXE` overrides both for tests.
 - On macOS the shim ignores `SIGPIPE`, so Orca closing its end of the pipe becomes a normal shutdown instead of a signal.
+- The shim watches `doubao-acp-account-generation.txt` beside itself. Guided
+  account switching changes the marker; an older session then exits and stops
+  only the CLI child it created, forcing a new chat instead of crossing accounts.
 
 ## Watchdog: a stall becomes a warning, then an error
 

@@ -60,9 +60,12 @@ If the CLI is already signed in, **Login CLI** never logs it out. **Guided
 account switch** requires a second explicit confirmation because the official
 CLI supports only one active account and switching still requires a fresh QR
 login. Its official `logout` interrupts running Doubao CLI tasks. After the new
-login succeeds, the plugin verifies the account, refreshes `model list`, clears
-the old in-memory quota cache, and asks you to open a new chat so an old session
-cannot cross accounts. The plugin never stores or copies login credentials.
+login succeeds, the plugin verifies the account, refreshes `model list`, and
+clears the old in-memory quota cache. Before the logout begins it also changes
+a non-secret account-generation marker. Every running shim watches that marker:
+on change it exits and stops only the CLI child it created, so an old
+conversation cannot cross accounts while the QR flow is in progress. Open a
+new chat after switching. The plugin never stores or copies login credentials.
 
 ## Models and invalid-model recovery
 
@@ -86,6 +89,18 @@ Existing installations with a previously authorized plugin-owned
 does not add, run, or document any Cookie extraction, decryption, copy/paste, or
 replay mechanism.
 
+Only when the quota response includes an account ID equal to the verified CLI
+user does the plugin store that CLI user ID and a SHA-256 fingerprint of the
+plugin-owned authorization. A same-account CLI re-login can then resume quota
+reads only while that authorization and its fingerprint remain unchanged. The
+plugin does not extract, refresh, or automatically renew a Cookie. A different
+CLI account cannot reuse the old authorization, and a request that was already
+in flight when the account changed is discarded instead of entering the new
+account's cache. The official CLI currently provides no documented
+machine-readable quota authorization, so an unbound, changed, unidentifiable,
+or mismatched authorization is reported with a retry button and the official
+page rather than guessed or replayed.
+
 When no supported machine-readable authorization is available, the panel now
 falls back clearly instead of sending users to an administrator/Python/profile-
 specific refresh script. It points to the official route:
@@ -108,6 +123,25 @@ package/gift buckets and remaining points from that shape instead of showing
 zero, and a successful response with no quota entries no longer renders a
 misleading 0/0 card (issue #9).
 
+## Runtime diagnosis and upgrades
+
+The panel checks the top-level official runtime files' link counts read-only,
+including `doubao[.exe]` and `update[.exe]`. An extra hard link can make the
+official launcher report "runtime missing or invalid" even though the files
+exist. The plugin reports the exact affected paths but never deletes the
+mirror, edits the runtime, or kills a process. Remove only a hard-link mirror
+you created, then retry the official CLI; when
+the source is unknown, repair with the official installer.
+
+Version `0.3.12` passed the original directory review but predates
+account-neutral model startup, one-shot invalid-model fallback, guided switching
+and old-session fencing. Marketplace mirrors may still say `0.3.12` is
+up-to-date. In that case remove the catalog-installed copy and install the
+current Git source/release, run **Install / repair bridge**, update the Kimi
+override to the displayed shim path, fully restart Orca, and open a new chat.
+See [upgrade and recovery](docs/upgrade-recovery.md) for the version and
+integrity-error matrix.
+
 ## Watchdog and privacy
 
 `shim.log` contains operational watchdog metadata. Full ACP traffic logging is
@@ -122,17 +156,24 @@ terminated.
 ## Build and test
 
 ```powershell
-# Windows (MinGW-w64)
-gcc -O2 -Wall -Wextra -Werror -o assets\doubao-acp-shim.exe shim\shim.c -lntdll
+# Windows (MinGW-w64). Build outside the immutable plugin content directory.
+$shimOut = Join-Path $env:TEMP 'doubao-acp-shim.exe'
+gcc -O2 -Wall -Wextra -Werror -o $shimOut shim\shim.c -lntdll
 python tests\test_shim.py -v
 ```
 
 ```bash
 # macOS Apple silicon
+shim_out="${TMPDIR:-/tmp}/doubao-acp-shim"
 xcrun clang -O2 -pthread -Wall -Wextra -Werror \
-  -o assets/doubao-acp-shim shim/shim.c
+  -o "$shim_out" shim/shim.c
 python3 tests/test_shim.py -v
 ```
+
+These commands are for a source checkout. Never compile in an installed
+`.../plugins/<id>/<contentHash>` directory: writing `assets/` there breaks
+Orca's integrity check. For a local manual test, copy the temporary output to
+the plugin-owned shim directory shown by the panel, not to plugin content.
 
 The tagged plugin source contains no binary or archive. CI builds and tests the
 Windows and macOS shims separately; the manual release workflow publishes both

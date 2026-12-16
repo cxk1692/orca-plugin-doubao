@@ -80,8 +80,10 @@ int main(int argc, char **argv) {
 
     if (argc >= 3 && strcmp(argv[1], "auth") == 0 && strcmp(argv[2], "status") == 0) {
         const char *auth = getenv("FAKE_AUTH_FILE");
+        const char *user = getenv("FAKE_AUTH_USER_ID");
+        if (!user || !user[0]) user = "42";
         if (file_exists(auth)) {
-            printf("Logged in; account verified\nUser ID: 42\n");
+            printf("Logged in; account verified\nUser ID: %s\n", user);
             return 0;
         }
         fprintf(stderr, "Not logged in\n");

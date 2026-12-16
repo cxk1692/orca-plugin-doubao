@@ -163,9 +163,29 @@ class ShimStartupTests(unittest.TestCase):
         finally:
             proc.close()
 
+    def test_account_generation_change_isolates_old_session(self) -> None:
+        proc = self.make()
+        try:
+            self.assertIn("result", self.initialize(proc))
+            marker = Path(proc.process.args[0]).parent / "doubao-acp-account-generation.txt"
+            marker.write_text("new-account-generation\n", encoding="utf-8")
+            proc.process.wait(timeout=5)
+            log = (Path(proc.process.args[0]).parent / "logs/shim.log").read_text(encoding="utf-8")
+            self.assertIn("account generation changed; isolating old session", log)
+        finally:
+            proc.close()
+
     def test_official_qr_login_flow_isolated_with_fake_cli(self) -> None:
         subprocess.run(
             ["node", "--experimental-strip-types", str(ROOT / "tests/test_login_flow.mjs"), str(self.fake)],
+            cwd=ROOT,
+            check=True,
+            env={**os.environ, "NODE_NO_WARNINGS": "1"},
+        )
+
+    def test_usage_account_binding_and_concurrent_switch(self) -> None:
+        subprocess.run(
+            ["node", "--experimental-strip-types", str(ROOT / "tests/test_usage_state.mjs"), str(self.fake)],
             cwd=ROOT,
             check=True,
             env={**os.environ, "NODE_NO_WARNINGS": "1"},

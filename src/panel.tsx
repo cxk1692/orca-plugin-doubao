@@ -484,10 +484,27 @@ export default function Panel() {
           <Card title="豆包 CLI">
             <Stack gap="xs">
               <Row justify="between">
+                <Text size="sm">插件版本</Text>
+                <Badge tone={s.env.pluginVersion.startsWith('0.3.') ? 'warning' : 'neutral'}>{s.env.pluginVersion}</Badge>
+              </Row>
+              {s.env.pluginVersion.startsWith('0.3.') ? (
+                <Text muted size="xs">0.3.x 仍可能使用账号专属模型并保留旧会话；请从 Git 源升级到当前版后重新安装桥接。</Text>
+              ) : null}
+              <Row justify="between">
                 <Text size="sm">可执行文件</Text>
                 <Badge tone={tone(s.cli.exists)}>{s.cli.exists ? '已找到' : '缺失'}</Badge>
               </Row>
               <Text muted size="xs">{s.cli.path}</Text>
+              <Row justify="between">
+                <Text size="sm">官方运行时硬链接</Text>
+                <Badge tone={s.runtime.state === 'ok' ? 'success' : 'danger'}>
+                  {s.runtime.state === 'ok' ? '正常' : `发现 ${s.runtime.linked.length} 项`}
+                </Badge>
+              </Row>
+              <Text muted size="xs">{s.runtime.note}</Text>
+              {s.runtime.linked.map((item) => (
+                <Text key={item.path} muted size="xs">{item.path}（链接数 {item.links}）</Text>
+              ))}
               <Row justify="between">
                 <Text size="sm">登录</Text>
                 <Badge tone={s.auth.state === 'ok' ? 'success' : s.auth.state === 'failed' ? 'danger' : 'neutral'}>
