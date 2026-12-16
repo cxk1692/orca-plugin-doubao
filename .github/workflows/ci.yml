@@ -46,6 +46,7 @@ jobs:
         shell: bash
         run: |
           python -c "import json; json.load(open('orca-plugin.json', encoding='utf-8'))"
+          node tools/verify-release-assets.mjs .github/release-assets/v0.4.2.json
       - name: Build release shim (Windows)
         if: runner.os == 'Windows'
         shell: pwsh

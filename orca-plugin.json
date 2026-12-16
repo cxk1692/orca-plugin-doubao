@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "doubao-acp",
   "name": "豆包 ACP 桥接",
-  "version": "0.4.1",
+  "version": "0.4.2",
   "description": "非官方桥接：把豆包 CLI 的 ACP 服务接到 Orca，提供状态、安装/修复、回滚、日志、额度与思考强度。插件只管理自有文件，不写 Orca 数据库、不改第三方 CLI、不终止他人进程。与字节跳动无关。",
   "license": "MIT",
   "engines": {

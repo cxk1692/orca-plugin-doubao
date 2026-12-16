@@ -34,12 +34,12 @@ const SHIM_ASSET = join('assets', SHIM_NAME)
 type ShimRelease = { url: string; sha256: string }
 const SHIM_RELEASES: Record<string, ShimRelease | undefined> = {
   'win32-x64': {
-    url: 'https://github.com/maolouis/orca-plugin-doubao/releases/download/v0.4.0/doubao-acp-shim.exe',
-    sha256: '1f23352f8eb5c3ede44e1c97be1ab54f9f73a2a4e839801ee36f9672697e0e5a'
+    url: 'https://github.com/maolouis/orca-plugin-doubao/releases/download/v0.4.2/doubao-acp-shim.exe',
+    sha256: 'ee5b4fcaed7d021777369295b7b62e203c6a496f9cff8e43e7ff680f3c7daa71'
   },
   'darwin-arm64': {
-    url: 'https://github.com/maolouis/orca-plugin-doubao/releases/download/v0.4.0/doubao-acp-shim',
-    sha256: 'c47a919ca50e4f2e20d5868d3aec1fea0b0aa378c9a8c97f64ee690e61792970'
+    url: 'https://github.com/maolouis/orca-plugin-doubao/releases/download/v0.4.2/doubao-acp-shim',
+    sha256: '905d3cb6e1e2f741d81c994245d9866b9bd475330db5e4fded31447e3f6eb89c'
   }
 }
 const EFFORT_NAME = 'doubao-acp-effort.txt'
