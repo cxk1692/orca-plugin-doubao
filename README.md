@@ -179,6 +179,18 @@ The tagged plugin source contains no binary or archive. CI builds and tests the
 Windows and macOS shims separately; the manual release workflow publishes both
 assets only after both jobs and their SHA-256 checks pass.
 
+## v0.4.2
+
+- Fence already-running current shims before a guided account logout, stopping
+  only each shim's own CLI child so an old conversation cannot cross accounts.
+- Bind an existing plugin-owned quota authorization to the verified CLI user
+  and its SHA-256 fingerprint; reject mismatches and discard stale in-flight
+  responses. Cookie extraction and automatic renewal remain out of scope.
+- Diagnose extra hard links in the official runtime read-only, show stale
+  plugin versions, and document safe upgrade/content-hash recovery (#12).
+- Pin both new native shim digests in source. The release publishes the exact
+  Windows x64 and macOS arm64 artifacts that passed the pre-release CI run.
+
 ## v0.4.1
 
 - Read quota from `package_entitlement_groups[].entitlements[]` when

@@ -5,8 +5,8 @@
 | Version | Directory status | Account/model behavior |
 | --- | --- | --- |
 | 0.3.12 | Approved in the original review; some catalog mirrors still resolve here | Predates the 0.4 account-neutral startup and can leave an already-running, account-specific session alive after a CLI login change. |
-| 0.4.0 / 0.4.1 | 0.4.1 is held from listing until a new tag pins native asset digests in source | Starts without an account-specific `--model`, retries one rejected explicit model once, and refreshes the official model list after guided login. |
-| Current source after 0.4.1 | Local tests/validation only until a new tag and matching native assets are published | Adds account-generation fencing, quota request generations/account binding, hard-link diagnosis, safe build paths, and source-pinned v0.4.0 asset digests. |
+| 0.4.0 / 0.4.1 | Superseded by 0.4.2 | Starts without an account-specific `--model`, retries one rejected explicit model once, and refreshes the official model list after guided login. |
+| 0.4.2 | Published only after the pinned Windows x64 and macOS arm64 artifact bytes pass CI and checksum verification | Adds account-generation fencing, quota request generations/account binding, hard-link diagnosis, safe build paths, and source-pinned v0.4.2 asset digests. |
 
 The source tree and a released native shim are separate artifacts. A new native
 shim behavior is not installed from a release until both platform assets are
