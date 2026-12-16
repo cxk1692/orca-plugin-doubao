@@ -31,13 +31,15 @@ const DEFAULT_SHIM_DIR = IS_WIN ? join(LOCALAPPDATA, 'doubao-acp', 'bin') : join
 const SHIM_NAME = IS_WIN ? 'doubao-acp-shim.exe' : 'doubao-acp-shim'
 const SHIM_ASSET = join('assets', SHIM_NAME)
 /** Orca's directory rejects executables inside the tagged commit, so marketplace installs fetch a pinned release asset. */
-type ShimRelease = { url: string }
+type ShimRelease = { url: string; sha256: string }
 const SHIM_RELEASES: Record<string, ShimRelease | undefined> = {
   'win32-x64': {
-    url: 'https://github.com/maolouis/orca-plugin-doubao/releases/download/v0.4.0/doubao-acp-shim.exe'
+    url: 'https://github.com/maolouis/orca-plugin-doubao/releases/download/v0.4.0/doubao-acp-shim.exe',
+    sha256: '1f23352f8eb5c3ede44e1c97be1ab54f9f73a2a4e839801ee36f9672697e0e5a'
   },
   'darwin-arm64': {
-    url: 'https://github.com/maolouis/orca-plugin-doubao/releases/download/v0.4.0/doubao-acp-shim'
+    url: 'https://github.com/maolouis/orca-plugin-doubao/releases/download/v0.4.0/doubao-acp-shim',
+    sha256: 'c47a919ca50e4f2e20d5868d3aec1fea0b0aa378c9a8c97f64ee690e61792970'
   }
 }
 const EFFORT_NAME = 'doubao-acp-effort.txt'
@@ -57,6 +59,10 @@ const BACKUP_ROOT = IS_WIN ? join(LOCALAPPDATA, 'doubao-acp', 'backups') : join(
 const DB = join(ORCA_DATA_DIR, 'profiles', 'local-default', 'profile-state.db')
 /** Cookie header copied from the signed-in Doubao desktop profile. */
 const USAGE_COOKIE = IS_WIN ? join(LOCALAPPDATA, 'doubao-acp', 'doubao-cookie.txt') : join(HOME, '.doubao-acp', 'doubao-cookie.txt')
+/** Non-secret binding for the legacy plugin-owned authorization. It prevents a
+ *  Cookie that succeeded for account A from being replayed after CLI switches
+ *  to B. The Cookie itself is never copied into this file. */
+const USAGE_BINDING = IS_WIN ? join(LOCALAPPDATA, 'doubao-acp', 'doubao-usage-binding.json') : join(HOME, '.doubao-acp', 'doubao-usage-binding.json')
 const USAGE_BASE = 'https://www.doubao.com'
 const USAGE_OFFICIAL_URL = 'https://www.doubao.com/chat/'
 const USAGE_OFFICIAL_PATH = '豆包网页或客户端：设置 → 订阅豆包专业版 → 订阅与额度管理'
@@ -69,7 +75,9 @@ let api: OrcaWorkerApi | null = null
 let statusCache: { at: number; status: DoubaoStatus } | null = null
 let usageCache: { at: number; userId: string | null; usage: DoubaoUsage } | null = null
 let lastAuthUserId: string | null = null
-let usageBlockedAfterAccountChange = false
+let usageGeneration = 0
+let accountChangeObserved = false
+let switchSourceUserId: string | null = null
 let loginProcess: ChildProcessByStdio<null, Readable, Readable> | null = null
 let loginTimer: ReturnType<typeof setTimeout> | null = null
 let loginSequence = 0
@@ -239,6 +247,48 @@ function pluginDir(): string {
   return candidates[0] ?? ''
 }
 
+function pluginVersion(dir = pluginDir()): string {
+  try {
+    const manifest = JSON.parse(readFileSync(join(dir, 'orca-plugin.json'), 'utf8')) as { version?: string }
+    return typeof manifest.version === 'string' ? manifest.version : 'unknown'
+  } catch {
+    return 'unknown'
+  }
+}
+
+/** Read-only diagnosis for the official launcher's nlink === 1 invariant.
+ *  Hard-link mirrors make its updater report a misleading "runtime invalid".
+ *  Inspect only regular files directly in the official runtime root. */
+function runtimeHealth(root = DOUBAO_HOME): DoubaoStatus['runtime'] {
+  const files = new Set([IS_WIN ? 'doubao.exe' : 'doubao', IS_WIN ? 'update.exe' : 'update'])
+  try {
+    for (const entry of readdirSync(root, { withFileTypes: true }).slice(0, 512)) {
+      if (entry.isFile()) files.add(entry.name)
+    }
+  } catch {
+    // The main CLI status already reports a missing runtime.
+  }
+  const linked: Array<{ path: string; links: number }> = []
+  for (const name of files) {
+    const path = join(root, name)
+    try {
+      const links = statSync(path).nlink
+      if (links > 1) linked.push({ path, links })
+    } catch {
+      // A missing updater is reported by the official launcher; do not invent a
+      // second diagnosis here when this plugin cannot repair vendor files.
+    }
+  }
+  return {
+    root,
+    state: linked.length ? 'hardlinked' : 'ok',
+    linked,
+    note: linked.length
+      ? '官方运行时文件存在额外硬链接；官方更新器会把它判为“运行时程序缺失或无效”。请关闭使用这些链接的会话，只删除你创建的镜像/临时链接目录，再重试官方 CLI；来源不明时请用官方安装器修复，插件不会删除外部文件。'
+      : '未在官方 CLI 运行时顶层文件中发现额外硬链接。'
+  }
+}
+
 async function shimDir(): Promise<string> {
   const configured = api ? ((await api.settings.get('shimDir')) ?? '') : ''
   const dir = String(configured).trim()
@@ -302,6 +352,17 @@ async function readAuth(verify = false): Promise<DoubaoStatus['auth']> {
   }
 }
 
+function observeAuthUser(userId: string | null): boolean {
+  const changed = Boolean(lastAuthUserId && userId && lastAuthUserId !== userId)
+  if (changed) {
+    usageCache = null
+    usageGeneration++
+    accountChangeObserved = true
+  }
+  if (userId) lastAuthUserId = userId
+  return changed
+}
+
 async function readBridge(shimPath: string): Promise<DoubaoStatus['bridge']> {
   const base = { dbPath: DB, dbExists: existsSync(DB), override: null as string | null, active: false, note: '' }
   if (!base.dbExists) return { ...base, note: '未找到 Orca 的 profile-state.db' }
@@ -341,11 +402,7 @@ async function buildStatus(force = false): Promise<DoubaoStatus> {
   // Local check, not --verify: the online verify call occasionally answers
   // `conflict` when another process checks at the same time.
   const auth = await readAuth(false)
-  if (lastAuthUserId && auth.userId && lastAuthUserId !== auth.userId) {
-    usageCache = null
-    usageBlockedAfterAccountChange = true
-  }
-  lastAuthUserId = auth.userId
+  observeAuthUser(auth.userId)
 
   const shimExists = existsSync(shim)
   let bytes = 0
@@ -365,10 +422,12 @@ async function buildStatus(force = false): Promise<DoubaoStatus> {
       node: process.version,
       platform: process.platform,
       arch: process.arch,
+      pluginVersion: pluginVersion(dir),
       pluginDir: dir,
       shimDir: dirname(shim)
     },
     cli: { path: DOUBAO_EXE, exists: cliExists },
+    runtime: runtimeHealth(),
     auth,
     shim: { path: shim, exists: shimExists, bytes, bundled: existsSync(join(dir, SHIM_ASSET)) },
     bridge: await readBridge(shim),
@@ -446,6 +505,46 @@ async function postUsage(path: string, body: unknown, cookie: string): Promise<a
   return json.data
 }
 
+type UsageBinding = { schema: 1; cliUserId: string; cookieSha256: string }
+
+function readUsageBinding(): UsageBinding | null {
+  try {
+    const value = JSON.parse(readFileSync(USAGE_BINDING, 'utf8')) as Partial<UsageBinding>
+    if (value.schema !== 1 || !/^\d+$/.test(value.cliUserId ?? '') || !/^[0-9a-f]{64}$/.test(value.cookieSha256 ?? '')) return null
+    return value as UsageBinding
+  } catch {
+    return null
+  }
+}
+
+function writeUsageBinding(cliUserId: string, cookieSha256: string): void {
+  const tmp = `${USAGE_BINDING}.tmp-${process.pid}`
+  mkdirSync(dirname(USAGE_BINDING), { recursive: true })
+  writeFileSync(tmp, `${JSON.stringify({ schema: 1, cliUserId, cookieSha256 })}\n`, 'utf8')
+  renameSync(tmp, USAGE_BINDING)
+}
+
+function overviewUserId(overview: any): string | null {
+  const candidates = [
+    overview?.user_id,
+    overview?.user?.user_id,
+    overview?.account?.user_id,
+    overview?.current_user?.user_id
+  ]
+  for (const value of candidates) {
+    const text = String(value ?? '')
+    if (/^\d+$/.test(text)) return text
+  }
+  return null
+}
+
+function staleUsage(): DoubaoUsage {
+  return emptyUsage(
+    `额度查询期间 CLI 账号发生了变化，已丢弃旧请求结果；旧账号数据没有写入缓存。请在新账号登录稳定后点“重试”。${USAGE_OFFICIAL_PATH}。`,
+    'unavailable'
+  )
+}
+
 /** Read the quota pool and recent point-consuming entries. */
 async function buildUsage(force = false): Promise<DoubaoUsage> {
   const auth = await readAuth(false)
@@ -458,18 +557,14 @@ async function buildUsage(force = false): Promise<DoubaoUsage> {
       state
     )
   }
-  if (lastAuthUserId && auth.userId && lastAuthUserId !== auth.userId) {
-    usageCache = null
-    usageBlockedAfterAccountChange = true
-  }
-  lastAuthUserId = auth.userId
-  if (usageBlockedAfterAccountChange) {
+  observeAuthUser(auth.userId)
+  if (!force && usageCache && usageCache.userId === auth.userId && Date.now() - usageCache.at < 5 * 60 * 1000) return usageCache.usage
+  if (!auth.userId) {
     return emptyUsage(
-      `账号刚刚发生变化，已清除旧账号额度缓存。为避免跨账号显示，本次不复用旧网页授权；请通过官方入口查看：${USAGE_OFFICIAL_PATH}。`,
+      `官方 CLI 表示已登录，但没有返回可用于同账号校验的用户 ID；为避免跨号显示，插件不会调用旧网页授权。请先点“刷新”重试 CLI 校验；仍无 ID 时请使用官方入口：${USAGE_OFFICIAL_PATH}。`,
       'unavailable'
     )
   }
-  if (!force && usageCache && usageCache.userId === auth.userId && Date.now() - usageCache.at < 5 * 60 * 1000) return usageCache.usage
   let cookie = ''
   try {
     cookie = readFileSync(USAGE_COOKIE, 'utf8').trim()
@@ -485,12 +580,47 @@ async function buildUsage(force = false): Promise<DoubaoUsage> {
     return usage
   }
 
+  const cookieSha256 = createHash('sha256').update(cookie).digest('hex')
+  const binding = readUsageBinding()
+  if (binding && (binding.cliUserId !== auth.userId || binding.cookieSha256 !== cookieSha256)) {
+    return emptyUsage(
+      `插件自有的旧网页授权已绑定到另一个已验证 CLI 账号（用户 ${binding.cliUserId}），不会跨号复用。当前官方 CLI 没有提供机器可读额度授权；切回该账号后点“重试”可自动恢复，其他账号请使用官方入口：${USAGE_OFFICIAL_PATH}。`,
+      'unavailable'
+    )
+  }
+  if (!binding && accountChangeObserved) {
+    return emptyUsage(
+      `检测到 CLI 账号已变化，但现有插件自有网页授权没有可验证的账号绑定，因此不会尝试旧授权。当前官方 CLI 没有机器可读额度接口；请点“重试”复核登录状态，或通过官方入口查看：${USAGE_OFFICIAL_PATH}。`,
+      'unavailable'
+    )
+  }
+
+  const requestGeneration = usageGeneration
+  const requestUserId = auth.userId
+
   try {
     const overview = await postUsage('/alice/commerce/sale/subscription/overview/', {}, cookie)
+    if (!binding) {
+      const authorizedUserId = overviewUserId(overview)
+      if (!authorizedUserId) {
+        return emptyUsage(
+          `额度接口没有返回可与 CLI 用户 ${requestUserId} 核对的账号 ID，因此本次响应已丢弃且不会绑定旧网页授权。当前官方 CLI 没有机器可读额度授权；请点“重试”复核，仍无 ID 时使用官方入口：${USAGE_OFFICIAL_PATH}。`,
+          'unavailable'
+        )
+      }
+      if (authorizedUserId !== requestUserId) {
+        return emptyUsage(
+          `额度授权属于用户 ${authorizedUserId}，与当前已验证 CLI 用户 ${requestUserId} 不一致；旧号响应已丢弃。请切回授权所属账号后点“重试”，或使用官方入口：${USAGE_OFFICIAL_PATH}。`,
+          'unavailable'
+        )
+      }
+      writeUsageBinding(requestUserId, cookieSha256)
+    }
     const timelineEntries: any[] = []
     let cursor: string | null = null
     let timeline: any = null
     for (let page = 0; page < 6; page++) {
+      if (usageGeneration !== requestGeneration) return staleUsage()
       const body: Record<string, unknown> = { category: 7, page_size: 50 }
       if (cursor) body.cursor = cursor
       timeline = await postUsage('/alice/commerce/usage/timeline/', body, cookie)
@@ -630,6 +760,14 @@ async function buildUsage(force = false): Promise<DoubaoUsage> {
       },
       tokenNote: TOKEN_NOTE
     }
+    const finalAuth = await readAuth(false)
+    observeAuthUser(finalAuth.userId)
+    if (
+      usageGeneration !== requestGeneration ||
+      finalAuth.state !== 'ok' ||
+      !requestUserId ||
+      finalAuth.userId !== requestUserId
+    ) return staleUsage()
     usageCache = { at: Date.now(), userId: auth.userId, usage }
     return usage
   } catch (error) {
@@ -705,8 +843,16 @@ function cleanupPluginArtifacts(opts: { shimDir?: string } = {}): string[] {
       }
     }
   } catch { /* dir absent */ }
-  // logs, effort (lives NEXT TO the exe), cookie, db-backup dir
-  for (const p of [join(shimDir, 'logs'), join(shimDir, EFFORT_NAME), USAGE_COOKIE, BACKUP_ROOT]) {
+  // logs, account fence, effort (lives NEXT TO the exe), legacy authorization
+  // and its non-secret account binding, db-backup dir
+  for (const p of [
+    join(shimDir, 'logs'),
+    join(shimDir, 'doubao-acp-account-generation.txt'),
+    join(shimDir, EFFORT_NAME),
+    USAGE_COOKIE,
+    USAGE_BINDING,
+    BACKUP_ROOT
+  ]) {
     try {
       if (existsSync(p)) {
         rmSync(p, { recursive: true, force: true })
@@ -717,17 +863,15 @@ function cleanupPluginArtifacts(opts: { shimDir?: string } = {}): string[] {
   return removed
 }
 
-/** Orca's catalog forbids binaries in the tagged tree; fetch the release asset and its published checksum instead. */
+/** Orca's catalog forbids binaries in the tagged tree. The reviewed source pins
+ *  each release asset digest; downloading a mutable checksum beside the binary
+ *  would not bind it to this plugin commit. */
 async function downloadShim(release: ShimRelease): Promise<Uint8Array> {
   const response = await fetch(release.url)
   if (!response.ok) throw new Error(`HTTP ${response.status} from GitHub Releases`)
   const bytes = new Uint8Array(await response.arrayBuffer())
-  const checksumResponse = await fetch(`${release.url}.sha256`)
-  if (!checksumResponse.ok) throw new Error(`HTTP ${checksumResponse.status} from release checksum`)
-  const expected = (await checksumResponse.text()).trim().split(/\s+/)[0]?.toLowerCase()
-  if (!/^[0-9a-f]{64}$/.test(expected ?? '')) throw new Error('Malformed release checksum')
   const hash = createHash('sha256').update(bytes).digest('hex')
-  if (hash !== expected) throw new Error(`SHA-256 mismatch: got ${hash}`)
+  if (hash !== release.sha256) throw new Error(`SHA-256 mismatch: expected ${release.sha256}, got ${hash}`)
   return bytes
 }
 
@@ -863,6 +1007,18 @@ function clearLoginQr(): void {
   }
 }
 
+async function fenceAccountSessions(): Promise<void> {
+  // Every current-source shim watches this non-secret marker. A changed value
+  // makes an old shim close only its own child and exit, forcing a fresh chat.
+  const dir = await shimDir()
+  const path = join(dir, 'doubao-acp-account-generation.txt')
+  const tmp = `${path}.tmp-${process.pid}`
+  mkdirSync(dir, { recursive: true })
+  writeFileSync(tmp, `${Date.now()}-${process.pid}-${++usageGeneration}\n`, 'utf8')
+  renameSync(tmp, path)
+  usageCache = null
+}
+
 function publishLogin(next: DoubaoLoginState): DoubaoLoginState {
   loginState = next
   try { api?.panels.post('doubao.loginChanged', next) } catch { /* no panel is open */ }
@@ -904,11 +1060,12 @@ async function finishLoginSuccess(): Promise<DoubaoLoginState> {
   clearLoginQr()
   statusCache = null
   usageCache = null
-  usageBlockedAfterAccountChange = true
-  lastAuthUserId = auth.userId
+  observeAuthUser(auth.userId)
+  const switched = Boolean(switchSourceUserId && auth.userId && switchSourceUserId !== auth.userId)
+  switchSourceUserId = null
   const next = publishLogin({
     state: 'signed-in',
-    message: `登录成功${auth.userId ? `（用户 ${auth.userId}）` : ''}；${models.ok ? '模型列表已刷新' : '模型刷新失败，请稍后点“刷新”重试'}。请新建聊天，避免复用旧账号会话。`,
+    message: `登录成功${auth.userId ? `（用户 ${auth.userId}）` : ''}；${models.ok ? '当前账号模型列表已刷新' : '模型刷新失败，请稍后点“刷新”重试'}。${switched ? '旧账号会话已隔离；' : ''}请新建聊天使用本次登录。`,
     qrAsset: null,
     startedAt: loginState.startedAt
   })
@@ -1001,11 +1158,13 @@ async function startLogin(): Promise<DoubaoLoginState> {
 
 async function switchAccount(): Promise<DoubaoLoginState> {
   if (loginProcess) await stopLogin('cancelled', '已取消上一轮登录。')
-  usageCache = null
-  usageBlockedAfterAccountChange = true
+  const before = await readAuth(false)
+  switchSourceUserId = before.state === 'ok' ? before.userId : lastAuthUserId
+  await fenceAccountSessions()
   statusCache = null
   const result = await run(DOUBAO_EXE, ['logout'], 30000)
   if (!result.ok) {
+    switchSourceUserId = null
     return publishLogin({
       state: 'failed',
       message: `官方退出登录失败，未继续换号：${result.text || '命令失败'}。原账号可能仍有效；请点刷新确认，必要时重新登录原账号。`,
@@ -1013,7 +1172,6 @@ async function switchAccount(): Promise<DoubaoLoginState> {
       startedAt: null
     })
   }
-  lastAuthUserId = null
   return startLogin()
 }
 
@@ -1026,7 +1184,10 @@ export const testHooks = {
   clearLoginQr,
   qrPathFromOutput,
   publishQr,
-  readAuth
+  readAuth,
+  buildUsage,
+  runtimeHealth,
+  fenceAccountSessions
 }
 
 export default function activate(orca: OrcaWorkerApi): void {
@@ -1057,6 +1218,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     const s = await buildStatus(true)
     return [
       `豆包 CLI：${s.cli.exists ? '已安装' : '缺失'}（${s.cli.path}）`,
+      `插件：${s.env.pluginVersion}；官方运行时硬链接：${s.runtime.state === 'ok' ? '未发现' : s.runtime.linked.map((item) => `${item.path} nlink=${item.links}`).join('，')}`,
       `登录：${s.auth.state} - ${s.auth.detail}`,
       `Shim：${s.shim.exists ? `已安装，${Math.round(s.shim.bytes / 1024)} KB` : '缺失'}（${s.shim.path}）`,
       `桥接：${s.bridge.active ? '已接管 Kimi 槽位' : '未接管'} - ${s.bridge.note}`

@@ -6,10 +6,17 @@ export type DoubaoStatus = {
     node: string
     platform: string
     arch: string
+    pluginVersion: string
     pluginDir: string
     shimDir: string
   }
   cli: { path: string; exists: boolean }
+  runtime: {
+    root: string
+    state: 'ok' | 'hardlinked'
+    linked: Array<{ path: string; links: number }>
+    note: string
+  }
   auth: { state: 'ok' | 'failed' | 'unknown'; detail: string; userId: string | null }
   shim: { path: string; exists: boolean; bytes: number; bundled: boolean }
   bridge: {

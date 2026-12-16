@@ -364,6 +364,12 @@ static path_char gLogDir[PATH_CAP] = {0};
 /* Effort value written by the panel (auto = leave it alone). Re-read before
    every prompt, so a change takes effect on the next turn. */
 static char gEffortFile[MAX_PATH] = "";
+/* The panel updates this non-secret generation marker before an account
+   switch. Existing shims then exit and stop only their own CLI child, so an
+   old conversation cannot silently continue under the new account. */
+static char gAccountGenerationFile[MAX_PATH] = "";
+static char gAccountGeneration[128] = "";
+static int account_generation_changed(void);
 
 static plat_lock_t gOutLock;   /* serialises writes to Orca's stdout */
 static plat_lock_t gLogLock;   /* serialises traffic-log writes + rotation */
@@ -2144,6 +2150,12 @@ static THREAD_RET watchdog(THREAD_ARG arg) {
         plat_sleep_ms(500);
         if (InterlockedCompareExchange(&gExit, 1, 1) == 1) return 0;
         cap_full_logs();
+        if (account_generation_changed()) {
+            note("WATCHDOG account generation changed; isolating old session");
+            fail_all_pending("豆包账号已切换；为避免旧会话跨账号继续，本会话已隔离。请新建聊天后重试。");
+            InterlockedExchange(&gExit, 1);
+            return 0;
+        }
 
         int code = 0;
         if (child_exit_status(&code)) {
@@ -2317,6 +2329,12 @@ static void load_watchdog_config(void) {
             }
             fclose(m);
         }
+        snprintf(gAccountGenerationFile, sizeof(gAccountGenerationFile), "%sdoubao-acp-account-generation.txt", dir);
+        FILE *generation = fopen(gAccountGenerationFile, "rb");
+        if (generation) {
+            if (!fgets(gAccountGeneration, sizeof(gAccountGeneration), generation)) gAccountGeneration[0] = 0;
+            fclose(generation);
+        }
     }
     char *env;
     if ((env = getenv("DOUBAO_ACP_WARN_MS")) != NULL) { unsigned long v = strtoul(env, NULL, 10); if (v >= 5000) gWarnMs = (DWORD)v; }
@@ -2324,6 +2342,19 @@ static void load_watchdog_config(void) {
     if ((env = getenv("DOUBAO_ACP_REQUEST_MS")) != NULL) { unsigned long v = strtoul(env, NULL, 10); if (v >= 5000) gReqMs = (DWORD)v; }
     if ((env = getenv("DOUBAO_ACP_MODEL")) != NULL && env[0] && strlen(env) < sizeof(gModel)) snprintf(gModel, sizeof(gModel), "%s", env);
     if (gAbortMs && gAbortMs < gWarnMs) gAbortMs = gWarnMs * 2;
+}
+
+static int account_generation_changed(void) {
+    if (!gAccountGenerationFile[0]) return 0;
+    char current[sizeof(gAccountGeneration)] = "";
+    FILE *f = fopen(gAccountGenerationFile, "rb");
+    if (f) {
+        if (!fgets(current, sizeof(current), f)) current[0] = 0;
+        fclose(f);
+    }
+    if (strcmp(current, gAccountGeneration) == 0) return 0;
+    copy_bounded(gAccountGeneration, sizeof(gAccountGeneration), current);
+    return 1;
 }
 
 static void stop_child(void) {
