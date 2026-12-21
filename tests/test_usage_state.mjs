@@ -6,7 +6,7 @@ import { dirname, join, resolve } from 'node:path'
 const fake = process.argv[2]
 assert.ok(fake, 'fake CLI path is required')
 const root = mkdtempSync(join(tmpdir(), 'doubao-usage-test-'))
-const auth = join(root, 'auth-state')
+const auth = join(root, 'custom-cli-config', 'Profile 10', 'auth-state')
 const usageRoot = process.platform === 'win32' ? join(root, 'doubao-acp') : join(root, '.doubao-acp')
 const cookie = join(usageRoot, 'doubao-cookie.txt')
 
@@ -15,6 +15,9 @@ process.env.FAKE_AUTH_FILE = auth
 process.env.FAKE_AUTH_USER_ID = '42'
 process.env.LOCALAPPDATA = root
 process.env.HOME = root
+process.env.APPDATA = join(root, 'roaming')
+process.env.DOUBAO_CLI_LOGIN_ROOT = dirname(auth)
+mkdirSync(dirname(auth), { recursive: true })
 mkdirSync(dirname(cookie), { recursive: true })
 writeFileSync(auth, 'signed-in')
 writeFileSync(cookie, 'sessionid=plugin-owned-test-authorization')
@@ -34,10 +37,11 @@ function json(data) {
 
 globalThis.fetch = async (url) => {
   if (String(url).includes('/subscription/overview/')) {
+    const responseId = overviewUserId
     markOverviewStarted?.()
     if (holdOverview) await new Promise((resolveWait) => { releaseOverview = resolveWait })
     return json({
-      user_id: overviewUserId,
+      user_id: responseId,
       current_subscription: { display: { short_name: 'Test' } },
       quota_balance_overview: {
         total_remaining_amount: '8',
@@ -50,7 +54,17 @@ globalThis.fetch = async (url) => {
   throw new Error(`unexpected fetch: ${url}`)
 }
 
-const { testHooks } = await import('../src/worker.ts')
+const worker = await import('../src/worker.ts')
+const { testHooks } = worker
+
+async function waitFor(predicate, message, timeout = 5000) {
+  const deadline = Date.now() + timeout
+  while (Date.now() < deadline) {
+    if (predicate()) return
+    await new Promise((resolveWait) => setTimeout(resolveWait, 20))
+  }
+  throw new Error(message)
+}
 
 try {
   const runtimeRoot = join(root, 'runtime')
@@ -75,6 +89,26 @@ try {
   const binding = JSON.parse(readFileSync(bindingPath, 'utf8'))
   assert.equal(binding.cliUserId, '42')
   assert.equal(binding.cookieSha256.length, 64)
+  for (const id of ['84', null]) {
+    overviewUserId = id
+    assert.equal((await testHooks.buildUsage(true)).state, 'unavailable')
+    assert.equal((await testHooks.buildUsage(false)).state, 'unavailable')
+  }
+  overviewUserId = '42'
+
+  // A newer rejection must also prevent a delayed, previously matching
+  // overview from restoring the cache under the same CLI identity.
+  holdOverview = true
+  overviewStarted = new Promise((resolveWait) => { markOverviewStarted = resolveWait })
+  const delayed = testHooks.buildUsage(true)
+  await overviewStarted
+  holdOverview = false
+  overviewUserId = '84'
+  assert.equal((await testHooks.buildUsage(true)).state, 'unavailable')
+  releaseOverview()
+  assert.equal((await delayed).state, 'unavailable')
+  assert.equal((await testHooks.buildUsage(false)).state, 'unavailable')
+  overviewUserId = '42'
 
   // A same-account logout/login rotates live sessions but keeps quota usable.
   await testHooks.fenceAccountSessions()
@@ -95,7 +129,7 @@ try {
   // Replacing the legacy authorization is not an automatic renewal path. Its
   // fingerprint must not silently inherit the old account binding.
   writeFileSync(cookie, 'sessionid=rotated-test-authorization')
-  const rotatedAuthorization = await testHooks.buildUsage(true)
+  const rotatedAuthorization = await testHooks.buildUsage(false)
   assert.equal(rotatedAuthorization.state, 'unavailable')
   assert.match(rotatedAuthorization.error, /旧网页授权已绑定|不会跨号复用/)
   writeFileSync(cookie, 'sessionid=plugin-owned-test-authorization')
@@ -114,7 +148,94 @@ try {
   assert.equal(stale.state, 'unavailable')
   assert.match(stale.error, /丢弃旧请求结果/)
 
-  console.log('usage identity binding, renewal limit, same-account recovery and concurrent switch simulations passed')
+  // Exercise the real panel/status-bar publication path. This uses only the
+  // absolute fake CLI and Node APIs: PATH deliberately contains no Python or
+  // helper executable, and the CLI config root is a non-default "Profile 10".
+  const oldPath = process.env.PATH
+  process.env.PATH = ''
+  process.env.FAKE_AUTH_USER_ID = '42'
+  overviewUserId = '42'
+  const handlers = new Map()
+  const posts = []
+  const statusUpdates = []
+  const fakeApi = {
+    settings: { get: async () => '' },
+    panels: {
+      handle(name, handler) { handlers.set(name, handler) },
+      post(event, payload) { posts.push({ event, payload }) }
+    },
+    host: {
+      async call(method, params) {
+        if (method === 'statusBar.update') statusUpdates.push(params)
+        return undefined
+      }
+    },
+    commands: { register() {} },
+    log() {}
+  }
+  const lastQuotaStatus = () => statusUpdates.filter((entry) => entry.id === 'doubao-quota').at(-1)
+  worker.default(fakeApi)
+  await testHooks.pushUsageStatus(true)
+  await waitFor(() => lastQuotaStatus()?.text === '豆包 8', 'initial quota was not published')
+  assert.equal(lastQuotaStatus().text, '豆包 8')
+  assert.equal(posts.filter((entry) => entry.event === 'doubao.usageChanged').at(-1).payload.ok, true)
+
+  // An external CLI switch is discovered by the same identity probe used by
+  // the monitor. Merely checking status must immediately withdraw both panel
+  // and status-bar quota before the old web authorization can be considered.
+  process.env.FAKE_AUTH_USER_ID = '84'
+  await handlers.get('doubao.status')({ force: true })
+  await waitFor(
+    () => lastQuotaStatus()?.text === '豆包 —' && posts.filter((entry) => entry.event === 'doubao.usageChanged').at(-1)?.payload?.ok === false,
+    'external account switch did not withdraw the status-bar quota'
+  )
+  const switchedPost = posts.filter((entry) => entry.event === 'doubao.usageChanged').at(-1).payload
+  assert.equal(switchedPost.ok, false)
+  assert.match(switchedPost.error, /旧账号额度已撤下|另一个已验证 CLI 账号/)
+
+  // A logged-in response without a stable user id is also unsafe: do not keep
+  // displaying whichever account happened to be cached previously.
+  process.env.FAKE_AUTH_STATUS_MODE = 'no-user-id'
+  await handlers.get('doubao.status')({ force: true })
+  await waitFor(
+    () => /没有返回可核对的用户 ID/.test(posts.filter((entry) => entry.event === 'doubao.usageChanged').at(-1)?.payload?.error ?? ''),
+    'unknown CLI identity did not withdraw the panel quota'
+  )
+  assert.equal(lastQuotaStatus().text, '豆包 —')
+
+  // Once the original identity is verified again, a forced refresh restores
+  // its bound quota without Python, elevation, or a Default-profile lookup.
+  delete process.env.FAKE_AUTH_STATUS_MODE
+  process.env.FAKE_AUTH_USER_ID = '42'
+  await testHooks.checkActiveIdentity()
+  await waitFor(
+    () => posts.filter((entry) => entry.event === 'doubao.usageChanged').at(-1)?.payload?.ok === true,
+    'verified identity did not refresh quota'
+  )
+  assert.equal(lastQuotaStatus().text, '豆包 8')
+  process.env.FAKE_AUTH_STATUS_MODE = 'unknown'
+  await handlers.get('doubao.usage')({ force: true })
+  assert.equal(lastQuotaStatus().text, '豆包 —')
+  delete process.env.FAKE_AUTH_STATUS_MODE
+  await handlers.get('doubao.usage')({ force: true })
+  assert.equal(lastQuotaStatus().text, '豆包 8')
+  // The delayed panel RPC must not republish quota after the monitor has
+  // cleared both surfaces, even when no manual refresh follows the switch.
+  holdOverview = true
+  overviewStarted = new Promise((resolveWait) => { markOverviewStarted = resolveWait })
+  const latePanel = handlers.get('doubao.usage')({ force: true })
+  await overviewStarted
+  process.env.FAKE_AUTH_USER_ID = '84'
+  await testHooks.checkActiveIdentity()
+  holdOverview = false
+  releaseOverview()
+  assert.equal((await latePanel).ok, false)
+  assert.equal(lastQuotaStatus().text, '豆包 —')
+  assert.equal(posts.filter((entry) => entry.event === 'doubao.usageChanged').at(-1).payload.ok, false)
+  process.env.PATH = oldPath
+
+  console.log('usage identity binding, external/profile switch withdrawal, unknown identity, in-flight fencing and no-Python non-default config passed')
 } finally {
+  try { await worker.deactivate() } catch {}
   rmSync(root, { recursive: true, force: true })
 }

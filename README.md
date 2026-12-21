@@ -89,6 +89,13 @@ Existing installations with a previously authorized plugin-owned
 does not add, run, or document any Cookie extraction, decryption, copy/paste, or
 replay mechanism.
 
+While the worker is active, it checks local CLI identity every five seconds
+to detect an external login or logout. A changed or unverifiable identity
+clears the quota cache and withdraws the old values from the panel and status
+bar. Every cache lookup checks the CLI identity and authorization fingerprint.
+Every fresh overview must identify the same user, even after binding. A late
+response cannot restore values discarded by a newer refresh.
+
 Only when the quota response includes an account ID equal to the verified CLI
 user does the plugin store that CLI user ID and a SHA-256 fingerprint of the
 plugin-owned authorization. A same-account CLI re-login can then resume quota

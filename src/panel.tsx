@@ -14,6 +14,8 @@ const detailOpen = atom<boolean>(false)
 const login = atom<DoubaoLoginState | null>(null)
 const confirmingSwitch = atom<boolean>(false)
 
+let usageRequestSequence = 0
+
 function tone(ok: boolean): 'success' | 'danger' {
   return ok ? 'success' : 'danger'
 }
@@ -31,12 +33,19 @@ async function refresh(force = true): Promise<void> {
 }
 
 async function refreshUsage(force = true, signal?: AbortSignal): Promise<void> {
+  const sequence = ++usageRequestSequence
   try {
-    set(usage, await plugin.request('doubao.usage', { force }, signal ? { signal } : undefined))
+    const next = await plugin.request('doubao.usage', { force }, signal ? { signal } : undefined)
+    if (sequence === usageRequestSequence) set(usage, next)
   } catch (error) {
-    if (signal?.aborted) return
+    if (signal?.aborted || sequence !== usageRequestSequence) return
     set(message, error instanceof Error ? error.message : String(error))
   }
+}
+
+function withdrawUsage(): void {
+  usageRequestSequence++
+  set(usage, null)
 }
 
 async function loginAction(name: 'doubao.login.start' | 'doubao.login.cancel' | 'doubao.login.refresh'): Promise<void> {
@@ -60,10 +69,10 @@ async function switchAccount(): Promise<void> {
   set(confirmingSwitch, false)
   set(busy, 'switch')
   try {
-    set(usage, null)
+    withdrawUsage()
     set(login, await plugin.request('doubao.account.switch', { confirmed: true }, { timeoutMs: 120_000 }))
     set(status, await plugin.request('doubao.status', { force: true }))
-    set(usage, await plugin.request('doubao.usage', { force: true }))
+    await refreshUsage(true)
   } catch (error) {
     set(message, `换号未完成：${error instanceof Error ? error.message : String(error)}。请点“登录 CLI”恢复登录。`)
   } finally {
@@ -345,7 +354,10 @@ function ModelPie({ models, label }: { models: DoubaoUsage['spend']['byModel']; 
 
 export function setup(ctx: PanelContext): void {
   ctx.subscriptions.push(plugin.on('doubao.changed', (payload) => set(status, payload)))
-  ctx.subscriptions.push(plugin.on('doubao.usageChanged', (payload) => set(usage, payload)))
+  ctx.subscriptions.push(plugin.on('doubao.usageChanged', (payload) => {
+    usageRequestSequence++
+    set(usage, payload)
+  }))
   ctx.subscriptions.push(plugin.on('doubao.loginChanged', (payload) => set(login, payload)))
   void refresh(false)
   void refreshUsage(false)

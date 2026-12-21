@@ -82,8 +82,14 @@ int main(int argc, char **argv) {
         const char *auth = getenv("FAKE_AUTH_FILE");
         const char *user = getenv("FAKE_AUTH_USER_ID");
         if (!user || !user[0]) user = "42";
+        const char *mode = getenv("FAKE_AUTH_STATUS_MODE");
+        if (mode && strcmp(mode, "unknown") == 0) {
+            fprintf(stderr, "Verification timeout\n");
+            return 2;
+        }
         if (file_exists(auth)) {
-            printf("Logged in; account verified\nUser ID: %s\n", user);
+            printf("Logged in; account verified\n");
+            if (!mode || strcmp(mode, "no-user-id") != 0) printf("User ID: %s\n", user);
             return 0;
         }
         fprintf(stderr, "Not logged in\n");
