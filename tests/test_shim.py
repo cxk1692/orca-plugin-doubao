@@ -191,6 +191,32 @@ class ShimStartupTests(unittest.TestCase):
             env={**os.environ, "NODE_NO_WARNINGS": "1"},
         )
 
+    def test_multi_account_fast_switch_uses_isolated_profiles(self) -> None:
+        subprocess.run(
+            ["node", "--experimental-strip-types", str(ROOT / "tests/test_account_profiles.mjs"), str(self.fake)],
+            cwd=ROOT,
+            check=True,
+            env={**os.environ, "NODE_NO_WARNINGS": "1"},
+        )
+
+    def test_active_account_marker_overrides_child_localappdata(self) -> None:
+        if sys.platform != "win32":
+            self.skipTest("isolated LOCALAPPDATA profiles are Windows-only")
+        case = self.root / self.id().rsplit(".", 1)[-1]
+        case.mkdir(exist_ok=True)
+        shim = case / f"doubao-acp-shim{self.shim.suffix}"
+        shutil.copy2(self.shim, shim)
+        profile_root = case / "isolated-profile-root"
+        profile_root.mkdir()
+        (case / "doubao-acp-active-account.txt").write_text(str(profile_root) + "\n", encoding="utf-8")
+        proc = ShimProcess(shim, self.fake, case, FAKE_DOUBAO_LOG_ENV="1")
+        try:
+            self.assertIn("result", self.initialize(proc))
+            launch = proc.launches()[0]
+            self.assertIn(f"env:LOCALAPPDATA={profile_root}", launch)
+        finally:
+            proc.close()
+
 
 if __name__ == "__main__":
     unittest.main()

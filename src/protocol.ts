@@ -41,6 +41,13 @@ export type DoubaoStatus = {
     restarts: number
     last: string
   }
+  /** 本机保存的 CLI 账号配置与当前快速切换状态。 */
+  accounts: {
+    supported: boolean
+    activeId: string
+    profiles: Array<{ id: string; userId: string | null; kind: 'system' | 'isolated'; active: boolean }>
+    note: string
+  }
 }
 
 export type DoubaoAction = { ok: boolean; steps: string[]; data?: Record<string, unknown> }
@@ -116,6 +123,10 @@ declare module 'orca' {
     'doubao.login.refresh': { output: DoubaoLoginState }
     /** After explicit UI confirmation, use official logout then show a fresh login QR. */
     'doubao.account.switch': { input: { confirmed: true }; output: DoubaoLoginState }
+    /** Start a QR login in a new isolated CLI profile without logging out the current account. */
+    'doubao.account.add': { output: DoubaoLoginState }
+    /** After explicit UI confirmation, activate an already-added local CLI profile without a QR scan. */
+    'doubao.account.activate': { input: { profileId: string; confirmed: true }; output: DoubaoAction }
   }
   interface PluginPanelEvents {
     'doubao.changed': DoubaoStatus

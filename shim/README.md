@@ -48,8 +48,13 @@ compiles the source on macOS.
 - `argv[0]` is the shim itself. It resolves the CLI from `%LOCALAPPDATA%\doubao_cli\app\current\doubao.exe` on Windows, or `~/Library/Application Support/doubao_cli/app/current/doubao` on macOS; `DOUBAO_ACP_CLI_EXE` overrides both for tests.
 - On macOS the shim ignores `SIGPIPE`, so Orca closing its end of the pipe becomes a normal shutdown instead of a signal.
 - The shim watches `doubao-acp-account-generation.txt` beside itself. Guided
-  account switching changes the marker; an older session then exits and stops
-  only the CLI child it created, forcing a new chat instead of crossing accounts.
+  account switching and profile switches change the marker; an older session
+  then exits and stops only the CLI child it created, forcing a new chat instead
+  of crossing accounts.
+- On Windows the shim reads `doubao-acp-active-account.txt` beside itself once
+  at startup. When non-empty, that plugin-managed root replaces `LOCALAPPDATA`
+  only in the environment of the shim's own CLI child. The shim lookup and all
+  other processes keep their original environment.
 
 ## Watchdog: a stall becomes a warning, then an error
 

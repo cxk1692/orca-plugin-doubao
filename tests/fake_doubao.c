@@ -1,11 +1,65 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <errno.h>
 #ifdef _WIN32
 #include <windows.h>
+#include <direct.h>
 #else
 #include <unistd.h>
+#include <sys/stat.h>
 #endif
+
+static int ensure_dir(const char *path) {
+#ifdef _WIN32
+    return _mkdir(path) == 0 || errno == EEXIST;
+#else
+    return mkdir(path, 0700) == 0 || errno == EEXIST;
+#endif
+}
+
+/* In profile mode the fake CLI stores its login state under the inherited
+   LOCALAPPDATA, mirroring how the real CLI isolates account data. */
+static int auth_path(char *out, size_t cap) {
+    const char *profile = getenv("FAKE_PROFILE_AUTH");
+    if (profile && profile[0]) {
+        const char *local = getenv("LOCALAPPDATA");
+        if (!local || !local[0]) return 0;
+        snprintf(out, cap, "%s/doubao_cli/fake-auth", local);
+        return 1;
+    }
+    const char *auth = getenv("FAKE_AUTH_FILE");
+    if (!auth || !auth[0]) { out[0] = 0; return 0; }
+    snprintf(out, cap, "%s", auth);
+    return 1;
+}
+
+static int ensure_auth_parent(const char *path) {
+    if (!getenv("FAKE_PROFILE_AUTH")) return 1;
+    char dir[4096];
+    snprintf(dir, sizeof(dir), "%s", path);
+    char *slash = strrchr(dir, '/');
+    if (!slash) return 1;
+    *slash = 0;
+    return ensure_dir(dir);
+}
+
+static void auth_user(char *out, size_t cap, const char *path) {
+    const char *envUser = getenv("FAKE_AUTH_USER_ID");
+    snprintf(out, cap, "%s", envUser && envUser[0] ? envUser : "42");
+    if (getenv("FAKE_PROFILE_AUTH")) {
+        FILE *f = fopen(path, "rb");
+        if (f) {
+            char stored[128] = "";
+            if (fgets(stored, sizeof(stored), f)) {
+                size_t n = strlen(stored);
+                while (n > 0 && (stored[n - 1] == '\n' || stored[n - 1] == '\r' || stored[n - 1] == ' ')) stored[--n] = 0;
+                if (n > 0) snprintf(out, cap, "%s", stored);
+            }
+            fclose(f);
+        }
+    }
+}
 
 static int file_exists(const char *path) {
     if (!path || !path[0]) return 0;
@@ -51,6 +105,10 @@ static void log_launch(int argc, char **argv) {
     FILE *f = fopen(path, "ab");
     if (!f) return;
     for (int i = 0; i < argc; i++) fprintf(f, "%s%s", i ? "|" : "", argv[i]);
+    if (getenv("FAKE_DOUBAO_LOG_ENV")) {
+        const char *local = getenv("LOCALAPPDATA");
+        fprintf(f, "|env:LOCALAPPDATA=%s", local ? local : "");
+    }
     fputc('\n', f);
     fclose(f);
 }
@@ -79,10 +137,11 @@ int main(int argc, char **argv) {
     log_launch(argc, argv);
 
     if (argc >= 3 && strcmp(argv[1], "auth") == 0 && strcmp(argv[2], "status") == 0) {
-        const char *auth = getenv("FAKE_AUTH_FILE");
-        const char *user = getenv("FAKE_AUTH_USER_ID");
-        if (!user || !user[0]) user = "42";
+        char auth[4096] = "";
+        auth_path(auth, sizeof(auth));
         if (file_exists(auth)) {
+            char user[128] = "";
+            auth_user(user, sizeof(user), auth);
             printf("Logged in; account verified\nUser ID: %s\n", user);
             return 0;
         }
@@ -94,8 +153,8 @@ int main(int argc, char **argv) {
         return 0;
     }
     if (argc >= 2 && strcmp(argv[1], "logout") == 0) {
-        const char *auth = getenv("FAKE_AUTH_FILE");
-        if (auth && auth[0]) remove(auth);
+        char auth[4096] = "";
+        if (auth_path(auth, sizeof(auth))) remove(auth);
         printf("Logged out\n");
         return 0;
     }
@@ -103,7 +162,8 @@ int main(int argc, char **argv) {
         const char *source = getenv("FAKE_QR_SOURCE");
         const char *target = getenv("FAKE_QR_PATH");
         const char *mode = getenv("FAKE_LOGIN_MODE");
-        const char *auth = getenv("FAKE_AUTH_FILE");
+        char auth[4096] = "";
+        int hasAuth = auth_path(auth, sizeof(auth));
         if (!source || !target || !copy_file(source, target)) {
             fprintf(stderr, "QR generation failed\n");
             return 2;
@@ -122,10 +182,16 @@ int main(int argc, char **argv) {
             fprintf(stderr, "Login failed\n");
             return 4;
         }
-        if (auth && auth[0]) {
+        if (hasAuth) {
+            if (!ensure_auth_parent(auth)) return 5;
             FILE *f = fopen(auth, "wb");
             if (!f) return 5;
-            fputs("fake", f);
+            if (getenv("FAKE_PROFILE_AUTH")) {
+                const char *user = getenv("FAKE_AUTH_USER_ID");
+                fputs(user && user[0] ? user : "42", f);
+            } else {
+                fputs("fake", f);
+            }
             fclose(f);
         }
         printf("Login successful\n");

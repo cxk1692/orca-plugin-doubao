@@ -360,6 +360,11 @@ static char *gRecPrompt = NULL;
 static int gSynthetic = 0;
 static volatile LONG gSyntheticConfigReply = 0;
 static path_char gLogDir[PATH_CAP] = {0};
+#if defined(_WIN32)
+/* Plugin-managed root (%LOCALAPPDATA% override) for the active CLI account
+   profile. Read once at startup; switching accounts restarts the shim. */
+static wchar_t gActiveAccountRoot[PATH_CAP] = {0};
+#endif
 
 /* Effort value written by the panel (auto = leave it alone). Re-read before
    every prompt, so a change takes effect on the next turn. */
@@ -1285,26 +1290,55 @@ static wchar_t *build_child_env(void) {
     if (!env) return NULL;
     size_t cap = 0;
     for (wchar_t *p = env; *p; p += wcslen(p) + 1) cap += wcslen(p) + 1;
-    wchar_t *out = (wchar_t *)malloc((cap + 2) * sizeof(wchar_t));
+    int hasActiveRoot = gActiveAccountRoot[0] != 0;
+    size_t rootLen = hasActiveRoot ? wcslen(gActiveAccountRoot) : 0;
+    wchar_t *out = (wchar_t *)malloc((cap + rootLen + 32) * sizeof(wchar_t));
     if (!out) { FreeEnvironmentStringsW(env); return NULL; }
     size_t used = 0;
     int stripped = 0;
+    int replacedLocalAppData = 0;
     for (wchar_t *p = env; *p; p += wcslen(p) + 1) {
         int drop = 0;
+        int callerIdentity = 0;
         for (size_t k = 0; k < sizeof(kStripEnv) / sizeof(kStripEnv[0]); k++) {
             size_t n = wcslen(kStripEnv[k]);
-            if (_wcsnicmp(p, kStripEnv[k], n) == 0 && p[n] == L'=') { drop = 1; break; }
+            if (_wcsnicmp(p, kStripEnv[k], n) == 0 && p[n] == L'=') {
+                drop = 1;
+                callerIdentity = 1;
+                break;
+            }
         }
-        if (drop) { stripped++; continue; }
+        if (!drop && hasActiveRoot && _wcsnicmp(p, L"LOCALAPPDATA", 12) == 0 && p[12] == L'=') {
+            drop = 1;
+            replacedLocalAppData = 1;
+        }
+        if (drop) {
+            if (callerIdentity) stripped++;
+            continue;
+        }
         size_t len = wcslen(p) + 1;
         memcpy(out + used, p, len * sizeof(wchar_t));
         used += len;
     }
+    if (hasActiveRoot) {
+        const wchar_t prefix[] = L"LOCALAPPDATA=";
+        size_t plen = wcslen(prefix);
+        memcpy(out + used, prefix, plen * sizeof(wchar_t));
+        used += plen;
+        memcpy(out + used, gActiveAccountRoot, rootLen * sizeof(wchar_t));
+        used += rootLen;
+        out[used++] = L'\0';
+    }
     out[used] = 0;
     FreeEnvironmentStringsW(env);
-    if (stripped) {
-        char msg[96];
-        snprintf(msg, sizeof(msg), "WATCHDOG stripped %d caller-identity env vars", stripped);
+    if (stripped || replacedLocalAppData) {
+        char msg[160];
+        if (stripped && replacedLocalAppData)
+            snprintf(msg, sizeof(msg), "WATCHDOG stripped %d caller-identity env vars (LOCALAPPDATA redirected to active account)", stripped);
+        else if (stripped)
+            snprintf(msg, sizeof(msg), "WATCHDOG stripped %d caller-identity env vars", stripped);
+        else
+            snprintf(msg, sizeof(msg), "WATCHDOG LOCALAPPDATA redirected to active account profile");
         note(msg);
     }
     return out;
@@ -2335,6 +2369,19 @@ static void load_watchdog_config(void) {
             if (!fgets(gAccountGeneration, sizeof(gAccountGeneration), generation)) gAccountGeneration[0] = 0;
             fclose(generation);
         }
+#if defined(_WIN32)
+        snprintf(path, sizeof(path), "%sdoubao-acp-active-account.txt", dir);
+        FILE *activeAccount = fopen(path, "rb");
+        if (activeAccount) {
+            char root[PATH_CAP * 2] = "";
+            if (fgets(root, sizeof(root), activeAccount)) {
+                size_t i = strlen(root);
+                while (i > 0 && (root[i - 1] == '\n' || root[i - 1] == '\r' || root[i - 1] == ' ' || root[i - 1] == '\t')) root[--i] = 0;
+                if (i > 0) MultiByteToWideChar(CP_UTF8, 0, root, -1, gActiveAccountRoot, PATH_CAP);
+            }
+            fclose(activeAccount);
+        }
+#endif
     }
     char *env;
     if ((env = getenv("DOUBAO_ACP_WARN_MS")) != NULL) { unsigned long v = strtoul(env, NULL, 10); if (v >= 5000) gWarnMs = (DWORD)v; }

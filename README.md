@@ -38,12 +38,12 @@ Default locations:
 | Logs | `%LOCALAPPDATA%\doubao-acp\bin\logs` | `~/.doubao-acp/bin/logs` |
 
 The plugin manages only its own shim directory, logs, temporary login QR image,
-and settings. It reads Orca's `profile-state.db` read-only to report whether the
-Kimi override is wired. It does not modify Orca files or databases, patch the
-Doubao CLI, terminate unrelated processes, or extract credentials from other
-applications.
+Windows account profile directories and settings. It reads Orca's
+`profile-state.db` read-only to report whether the Kimi override is wired. It
+does not modify Orca files or databases, patch the Doubao CLI, terminate
+unrelated processes, or extract credentials from other applications.
 
-## Login and guided account switching
+## Login, multi-account profiles and switching
 
 The panel's **Login CLI** button runs the official command:
 
@@ -56,16 +56,29 @@ The QR is never uploaded or logged, and the plugin deletes its local display
 copy after success, cancellation, failure, timeout, or worker shutdown. A
 second click cannot start a duplicate login; expired QRs can be refreshed.
 
-If the CLI is already signed in, **Login CLI** never logs it out. **Guided
-account switch** requires a second explicit confirmation because the official
-CLI supports only one active account and switching still requires a fresh QR
-login. Its official `logout` interrupts running Doubao CLI tasks. After the new
-login succeeds, the plugin verifies the account, refreshes `model list`, and
-clears the old in-memory quota cache. Before the logout begins it also changes
-a non-secret account-generation marker. Every running shim watches that marker:
-on change it exits and stops only the CLI child it created, so an old
-conversation cannot cross accounts while the QR flow is in progress. Open a
-new chat after switching. The plugin never stores or copies login credentials.
+If the CLI is already signed in, **Login CLI** never logs it out.
+
+On Windows, the **Account quick switch** card adds accounts without logging out
+the current one. **Add account** runs the official login into a staging
+directory, verifies the resulting account, and moves that directory to
+`%LOCALAPPDATA%\doubao-acp\accounts\profiles\<profile-id>`. Each account gets
+its own CLI data root; the default account keeps the normal `%LOCALAPPDATA%`
+directory. Switching verifies the target with official `auth status`, changes
+the non-secret account-generation marker, and updates a marker beside the shim
+so its next CLI child receives that root as `LOCALAPPDATA`. Later switches need
+no QR scan. The plugin does not read, copy, export or decrypt session files;
+the official CLI creates them inside the selected profile directory. A missing
+or expired target rolls back to the previous account. Switching interrupts
+running tasks and isolates old sessions, so open a new chat afterwards. macOS
+keeps logout-and-relogin because changing a CLI child's `HOME` would also affect
+its tools and configuration.
+
+**Guided logout and relogin** requires a second explicit confirmation and a
+fresh QR scan. Its official `logout` interrupts running tasks. After the login,
+the plugin verifies the account, refreshes `model list`, and clears the old
+in-memory quota cache. Every running shim watches the account-generation marker
+and exits with only its own child on change, so an old conversation cannot cross
+accounts. The plugin never reads or copies login credentials.
 
 ## Models and invalid-model recovery
 
@@ -221,9 +234,10 @@ assets only after both jobs and their SHA-256 checks pass.
 
 - Orca currently has no plugin contribution for a new chat provider, so the tab
   still says **Kimi**.
-- The official Doubao CLI supports one active account. Account switching still
-  requires logout and a new QR scan; saved multi-account profiles are not
-  available through its documented interface.
+- The official Doubao CLI exposes one active account per CLI data directory.
+  Windows quick switching uses separate plugin-managed `LOCALAPPDATA` roots and
+  relies on the CLI honoring that standard environment variable; it is not a
+  documented vendor multi-account API. macOS still uses logout plus a fresh QR.
 - Detailed automatic quota reading has no documented official CLI/API
   authorization source. Use the official subscription and quota page when the
   panel reports that authorization is unavailable.

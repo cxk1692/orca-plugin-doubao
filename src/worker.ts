@@ -64,6 +64,13 @@ const USAGE_COOKIE = IS_WIN ? join(LOCALAPPDATA, 'doubao-acp', 'doubao-cookie.tx
  *  to B. The Cookie itself is never copied into this file. */
 const USAGE_BINDING = IS_WIN ? join(LOCALAPPDATA, 'doubao-acp', 'doubao-usage-binding.json') : join(HOME, '.doubao-acp', 'doubao-usage-binding.json')
 const USAGE_BASE = 'https://www.doubao.com'
+/** Plugin-owned isolated CLI profiles for fast account switching. The active
+ *  profile's directory is passed to the CLI as LOCALAPPDATA (Windows), while the
+ *  system profile continues to use the account's normal CLI location. */
+const ACCOUNTS_ROOT = IS_WIN ? join(LOCALAPPDATA, 'doubao-acp', 'accounts') : join(HOME, '.doubao-acp', 'accounts')
+const PROFILES_PATH = join(ACCOUNTS_ROOT, 'profiles.json')
+const ACTIVE_ACCOUNT_MARKER = 'doubao-acp-active-account.txt'
+const MULTI_ACCOUNT_SUPPORTED = IS_WIN
 const USAGE_OFFICIAL_URL = 'https://www.doubao.com/chat/'
 const USAGE_OFFICIAL_PATH = '豆包网页或客户端：设置 → 订阅豆包专业版 → 订阅与额度管理'
 const USAGE_QUERY =
@@ -82,6 +89,17 @@ let loginProcess: ChildProcessByStdio<null, Readable, Readable> | null = null
 let loginTimer: ReturnType<typeof setTimeout> | null = null
 let loginSequence = 0
 let loginState: DoubaoLoginState = { state: 'idle', message: '尚未开始登录', qrAsset: null, startedAt: null }
+
+type AccountProfile = {
+  id: string
+  userId: string
+  kind: 'system' | 'isolated'
+  createdAt: number
+  lastUsedAt: number
+}
+type AccountsStore = { schema: 1; activeId: string; profiles: AccountProfile[] }
+type LoginContext = { addAccount: boolean; stagingRoot: string | null }
+let loginContext: LoginContext | null = null
 /** Timers/handles to release when Orca unloads the worker (deactivate). */
 const disposers: Array<() => void> = []
 
@@ -328,18 +346,139 @@ function sameBridgePath(a: string, b: string): boolean {
   return nameA === nameB && nameA.toLowerCase() === SHIM_NAME.toLowerCase()
 }
 
-function run(file: string, args: string[], timeoutMs: number): Promise<{ ok: boolean; text: string }> {
+function newSystemProfile(): AccountProfile {
+  return { id: 'system', userId: '', kind: 'system', createdAt: 0, lastUsedAt: 0 }
+}
+
+function readAccountsStore(): AccountsStore {
+  const fallback = (): AccountsStore => ({ schema: 1, activeId: 'system', profiles: [newSystemProfile()] })
+  let parsed: any
+  try {
+    parsed = JSON.parse(readFileSync(PROFILES_PATH, 'utf8'))
+  } catch {
+    return fallback()
+  }
+  if (!parsed || parsed.schema !== 1 || !Array.isArray(parsed.profiles)) return fallback()
+  const profiles: AccountProfile[] = []
+  for (const item of parsed.profiles) {
+    if (!item || typeof item.id !== 'string' || !item.id || typeof item.userId !== 'string') continue
+    if (item.kind !== 'system' && item.kind !== 'isolated') continue
+    if (!/^[a-zA-Z0-9_-]+$/.test(item.id)) continue
+    profiles.push({
+      id: item.id,
+      userId: item.userId,
+      kind: item.kind,
+      createdAt: Number(item.createdAt) || 0,
+      lastUsedAt: Number(item.lastUsedAt) || 0
+    })
+  }
+  if (!profiles.some((p) => p.id === 'system')) profiles.unshift(newSystemProfile())
+  const ids = new Set(profiles.map((p) => p.id))
+  const activeId = typeof parsed.activeId === 'string' && ids.has(parsed.activeId) ? parsed.activeId : 'system'
+  return { schema: 1, activeId, profiles }
+}
+
+function writeAccountsStore(store: AccountsStore): void {
+  mkdirSync(ACCOUNTS_ROOT, { recursive: true })
+  const tmp = `${PROFILES_PATH}.tmp-${process.pid}-${Date.now()}`
+  writeFileSync(tmp, JSON.stringify(store, null, 2), 'utf8')
+  renameSync(tmp, PROFILES_PATH)
+}
+
+function accountProfileRoot(profile: AccountProfile | null | undefined): string | null {
+  return profile && profile.kind === 'isolated' ? join(ACCOUNTS_ROOT, 'profiles', profile.id) : null
+}
+
+function activeAccountProfile(): AccountProfile {
+  const store = readAccountsStore()
+  return store.profiles.find((p) => p.id === store.activeId) ?? store.profiles.find((p) => p.id === 'system') ?? newSystemProfile()
+}
+
+function activeAccountRoot(): string | null {
+  return accountProfileRoot(activeAccountProfile())
+}
+
+function cliEnvForRoot(root: string | null): NodeJS.ProcessEnv {
+  // Windows keeps USERPROFILE intact; only the vendor CLI's LOCALAPPDATA root
+  // changes. The plugin never reads or copies the session files written there.
+  return IS_WIN && root ? { ...process.env, LOCALAPPDATA: root } : { ...process.env }
+}
+
+function activeCliEnv(): NodeJS.ProcessEnv {
+  return cliEnvForRoot(activeAccountRoot())
+}
+
+function ensureProfiles(auth: DoubaoStatus['auth']): AccountsStore {
+  const store = readAccountsStore()
+  let changed = false
+  let system = store.profiles.find((p) => p.id === 'system')
+  if (!system) {
+    system = newSystemProfile()
+    store.profiles.unshift(system)
+    changed = true
+  }
+  if (store.activeId === 'system' && auth.state === 'ok' && auth.userId && system.userId !== auth.userId) {
+    system.userId = auth.userId
+    changed = true
+  }
+  if (!store.profiles.some((p) => p.id === store.activeId)) {
+    store.activeId = 'system'
+    changed = true
+  }
+  if (changed) {
+    try { writeAccountsStore(store) } catch { /* status remains readable even if metadata cannot be refreshed */ }
+  }
+  return store
+}
+
+function nextProfileId(store: AccountsStore): string {
+  const used = new Set(store.profiles.map((p) => p.id))
+  for (let n = 1; n < 10000; n++) {
+    const id = `acct-${n}`
+    if (!used.has(id)) return id
+  }
+  return `acct-${Date.now()}`
+}
+
+let activeMarkerMemo: string | null | undefined = undefined
+
+async function writeActiveAccountMarker(root: string | null): Promise<void> {
+  const dir = await shimDir()
+  mkdirSync(dir, { recursive: true })
+  const path = join(dir, ACTIVE_ACCOUNT_MARKER)
+  const tmp = `${path}.tmp-${process.pid}-${Date.now()}`
+  writeFileSync(tmp, root ? `${root}\n` : '', 'utf8')
+  renameSync(tmp, path)
+  activeMarkerMemo = root
+}
+
+async function syncActiveAccountMarker(): Promise<void> {
+  if (!MULTI_ACCOUNT_SUPPORTED) return
+  const root = activeAccountRoot()
+  if (activeMarkerMemo === root) return
+  try { await writeActiveAccountMarker(root) } catch { /* shim may not be installed yet */ }
+}
+
+function invalidateAccountState(userId: string | null): void {
+  statusCache = null
+  usageCache = null
+  usageGeneration++
+  accountChangeObserved = true
+  lastAuthUserId = userId
+}
+
+function run(file: string, args: string[], timeoutMs: number, env?: NodeJS.ProcessEnv): Promise<{ ok: boolean; text: string }> {
   return new Promise((resolve) => {
-    execFile(file, args, { encoding: 'utf8', timeout: timeoutMs, windowsHide: true }, (err, stdout, stderr) => {
+    execFile(file, args, { encoding: 'utf8', timeout: timeoutMs, windowsHide: true, ...(env ? { env } : {}) }, (err, stdout, stderr) => {
       const text = `${stdout ?? ''}${stderr ?? ''}`.trim()
       resolve({ ok: !err, text })
     })
   })
 }
 
-async function readAuth(verify = false): Promise<DoubaoStatus['auth']> {
+async function readAuth(verify = false, env?: NodeJS.ProcessEnv): Promise<DoubaoStatus['auth']> {
   if (!existsSync(DOUBAO_EXE)) return { state: 'failed', detail: `未找到 ${basename(DOUBAO_EXE)}`, userId: null }
-  const result = await run(DOUBAO_EXE, verify ? ['auth', 'status', '--verify'] : ['auth', 'status'], 20000)
+  const result = await run(DOUBAO_EXE, verify ? ['auth', 'status', '--verify'] : ['auth', 'status'], 20000, env ?? activeCliEnv())
   const text = result.text.replace(/\s+/g, ' ').slice(0, 600)
   const transient = /conflict|无法在线复核|稍后重试|timeout/i.test(result.text)
   const denied = /未登录|尚未登录|not\s+logged\s+in|logged\s+out|expired/i.test(result.text)
@@ -403,6 +542,21 @@ async function buildStatus(force = false): Promise<DoubaoStatus> {
   // `conflict` when another process checks at the same time.
   const auth = await readAuth(false)
   observeAuthUser(auth.userId)
+  const store = ensureProfiles(auth)
+  await syncActiveAccountMarker()
+  const accounts: DoubaoStatus['accounts'] = {
+    supported: MULTI_ACCOUNT_SUPPORTED,
+    activeId: store.activeId,
+    profiles: store.profiles.map((profile) => ({
+      id: profile.id,
+      userId: profile.userId || null,
+      kind: profile.kind,
+      active: profile.id === store.activeId
+    })),
+    note: MULTI_ACCOUNT_SUPPORTED
+      ? '每个账号使用独立的本机 CLI 配置目录；首次添加需扫码一次，之后切换无需扫码。插件不读取会话文件；切换会中断当前账号任务并要求新建聊天。'
+      : 'macOS 暂未启用独立账号目录（避免改变 CLI 子进程的 HOME 环境影响工具和配置）；仍可使用“退出并重登”换号。'
+  }
 
   const shimExists = existsSync(shim)
   let bytes = 0
@@ -429,6 +583,7 @@ async function buildStatus(force = false): Promise<DoubaoStatus> {
     cli: { path: DOUBAO_EXE, exists: cliExists },
     runtime: runtimeHealth(),
     auth,
+    accounts,
     shim: { path: shim, exists: shimExists, bytes, bundled: existsSync(join(dir, SHIM_ASSET)) },
     bridge: await readBridge(shim),
     effort: { current: effort.current, path: effortPath, note: effort.note },
@@ -1046,9 +1201,102 @@ function publishQr(source: string): string {
   return `assets/${basename(assets[index])}`
 }
 
-async function finishLoginSuccess(): Promise<DoubaoLoginState> {
-  const auth = await readAuth(true)
-  if (auth.state !== 'ok') {
+function cleanupStagingRoot(context: LoginContext | null): void {
+  if (!context?.stagingRoot) return
+  try { rmSync(context.stagingRoot, { recursive: true, force: true }) } catch { /* best effort */ }
+}
+
+function installProfileRoot(stagingRoot: string, finalRoot: string): void {
+  mkdirSync(dirname(finalRoot), { recursive: true })
+  let backup: string | null = null
+  if (existsSync(finalRoot)) {
+    backup = `${finalRoot}.old-${process.pid}-${Date.now()}`
+    renameSync(finalRoot, backup)
+  }
+  try {
+    renameSync(stagingRoot, finalRoot)
+  } catch (error) {
+    if (backup) {
+      try { if (!existsSync(finalRoot)) renameSync(backup, finalRoot) } catch { /* keep original error */ }
+    }
+    throw error
+  }
+  if (backup) {
+    try { rmSync(backup, { recursive: true, force: true }) } catch { /* best effort */ }
+  }
+}
+
+async function commitAddedProfile(userId: string, stagingRoot: string): Promise<{ ok: boolean; message: string; profileId?: string }> {
+  try {
+    const store = readAccountsStore()
+    const previousActiveId = store.activeId
+    const previousActive = store.profiles.find((p) => p.id === previousActiveId) ?? store.profiles.find((p) => p.id === 'system')
+    let system = store.profiles.find((p) => p.id === 'system')
+    if (!system) {
+      system = newSystemProfile()
+      store.profiles.unshift(system)
+    }
+    const systemAuth = await readAuth(false, cliEnvForRoot(null))
+    if (systemAuth.state === 'ok' && systemAuth.userId) system.userId = systemAuth.userId
+
+    const existingSystem = systemAuth.state === 'ok' && systemAuth.userId === userId
+      ? store.profiles.find((p) => p.kind === 'system')
+      : undefined
+    const existingIsolated = store.profiles.find((p) => p.kind === 'isolated' && p.userId === userId)
+    let target: AccountProfile
+    let installMode: 'discard' | 'replace' | 'new'
+    if (existingSystem) {
+      target = existingSystem
+      installMode = 'discard'
+    } else if (existingIsolated) {
+      target = existingIsolated
+      installMode = 'replace'
+    } else {
+      const id = nextProfileId(store)
+      target = { id, userId, kind: 'isolated', createdAt: Date.now(), lastUsedAt: Date.now() }
+      installMode = 'new'
+    }
+
+    await fenceAccountSessions()
+    if (installMode === 'discard') {
+      rmSync(stagingRoot, { recursive: true, force: true })
+    } else if (installMode === 'replace') {
+      installProfileRoot(stagingRoot, accountProfileRoot(target)!)
+      target.userId = userId
+      target.lastUsedAt = Date.now()
+    } else {
+      const finalRoot = join(ACCOUNTS_ROOT, 'profiles', target.id)
+      mkdirSync(dirname(finalRoot), { recursive: true })
+      renameSync(stagingRoot, finalRoot)
+      store.profiles.push(target)
+    }
+
+    store.activeId = target.id
+    writeAccountsStore(store)
+    await writeActiveAccountMarker(accountProfileRoot(target))
+    const verified = await readAuth(false, cliEnvForRoot(accountProfileRoot(target)))
+    if (verified.state !== 'ok' || verified.userId !== userId) {
+      store.activeId = previousActiveId
+      writeAccountsStore(store)
+      await writeActiveAccountMarker(accountProfileRoot(previousActive))
+      invalidateAccountState(previousActive?.userId || null)
+      return { ok: false, message: `添加账号后校验失败：${verified.detail || '目标账号会话不可用'}。已恢复原账号，请重新添加该账号。` }
+    }
+    invalidateAccountState(userId)
+    return { ok: true, profileId: target.id, message: `已添加并切换到用户 ${userId}` }
+  } catch (error) {
+    cleanupStagingRoot({ addAccount: true, stagingRoot })
+    return { ok: false, message: `添加账号失败：${error instanceof Error ? error.message : String(error)}` }
+  }
+}
+
+async function finishLoginSuccess(context: LoginContext, envRoot: string | null): Promise<DoubaoLoginState> {
+  const env = cliEnvForRoot(envRoot)
+  const auth = await readAuth(true, env)
+  if (auth.state !== 'ok' || !auth.userId) {
+    cleanupStagingRoot(context)
+    loginContext = null
+    clearLoginQr()
     return publishLogin({
       state: 'failed',
       message: `扫码流程已结束，但官方 CLI 未确认登录成功：${auth.detail}。请重试登录。`,
@@ -1056,8 +1304,35 @@ async function finishLoginSuccess(): Promise<DoubaoLoginState> {
       startedAt: loginState.startedAt
     })
   }
-  const models = await run(DOUBAO_EXE, ['model', 'list', '--json'], 60000)
+  const models = await run(DOUBAO_EXE, ['model', 'list', '--json'], 60000, env)
   clearLoginQr()
+  if (context.addAccount) {
+    const commit = await commitAddedProfile(auth.userId, context.stagingRoot ?? '')
+    loginContext = null
+    switchSourceUserId = null
+    if (!commit.ok) {
+      return publishLogin({ state: 'failed', message: commit.message, qrAsset: null, startedAt: loginState.startedAt })
+    }
+    statusCache = null
+    const next = publishLogin({
+      state: 'signed-in',
+      message: `${commit.message}（无需再次扫码）；${models.ok ? '当前账号模型列表已刷新' : '模型刷新失败，请稍后点“刷新”重试'}。旧账号会话已隔离，请新建聊天。`,
+      qrAsset: null,
+      startedAt: loginState.startedAt
+    })
+    try { api?.panels.post('doubao.changed', await buildStatus(true)) } catch { /* panel may be closed */ }
+    try { api?.panels.post('doubao.usageChanged', await buildUsage(true)) } catch { /* panel may be closed */ }
+    return next
+  }
+
+  const store = readAccountsStore()
+  const active = store.profiles.find((p) => p.id === store.activeId) ?? store.profiles.find((p) => p.id === 'system')
+  if (active) {
+    active.userId = auth.userId
+    active.lastUsedAt = Date.now()
+    try { writeAccountsStore(store) } catch { /* metadata refresh is best effort */ }
+  }
+  loginContext = null
   statusCache = null
   usageCache = null
   observeAuthUser(auth.userId)
@@ -1076,6 +1351,8 @@ async function finishLoginSuccess(): Promise<DoubaoLoginState> {
 
 async function stopLogin(state: 'cancelled' | 'expired', message: string): Promise<DoubaoLoginState> {
   const child = loginProcess
+  const context = loginContext
+  loginContext = null
   const next = publishLogin({ state, message, qrAsset: null, startedAt: loginState.startedAt })
   if (loginTimer) { clearTimeout(loginTimer); loginTimer = null }
   if (child && child.exitCode === null) {
@@ -1087,27 +1364,52 @@ async function stopLogin(state: 'cancelled' | 'expired', message: string): Promi
     })
   }
   loginProcess = null
+  cleanupStagingRoot(context)
   clearLoginQr()
   return next
 }
 
-async function startLogin(): Promise<DoubaoLoginState> {
+async function beginLogin(addAccount: boolean): Promise<DoubaoLoginState> {
   if (loginProcess && loginProcess.exitCode === null) return loginState
-  const auth = await readAuth(false)
-  if (auth.state === 'ok') {
-    return publishLogin({
-      state: 'signed-in',
-      message: `CLI 已登录${auth.userId ? `（用户 ${auth.userId}）` : ''}；不会自动退出。换号请使用“引导换号”并确认中断影响。`,
-      qrAsset: null,
-      startedAt: null
-    })
+  if (addAccount) {
+    if (!MULTI_ACCOUNT_SUPPORTED) {
+      return publishLogin({ state: 'failed', message: '当前平台暂未启用独立账号目录；请继续使用“退出并重登”换号。', qrAsset: null, startedAt: null })
+    }
+  } else {
+    const auth = await readAuth(false)
+    if (auth.state === 'ok') {
+      return publishLogin({
+        state: 'signed-in',
+        message: `CLI 已登录${auth.userId ? `（用户 ${auth.userId}）` : ''}；不会自动退出。需要多账号时请点“添加账号”；更换当前账号请使用“退出并重登”并确认中断影响。`,
+        qrAsset: null,
+        startedAt: null
+      })
+    }
   }
   clearLoginQr()
+  let stagingRoot: string | null = null
+  if (addAccount) {
+    mkdirSync(ACCOUNTS_ROOT, { recursive: true })
+    stagingRoot = join(ACCOUNTS_ROOT, `staging-${process.pid}-${Date.now()}`)
+    mkdirSync(stagingRoot, { recursive: true })
+  }
+  const context: LoginContext = { addAccount, stagingRoot }
+  loginContext = context
+  const envRoot = addAccount ? stagingRoot : activeAccountRoot()
   const startedAt = Date.now()
-  publishLogin({ state: 'starting', message: '正在启动官方豆包 CLI 登录…', qrAsset: null, startedAt })
+  publishLogin({
+    state: 'starting',
+    message: addAccount ? '正在启动官方豆包 CLI 扫码添加账号（不会退出当前账号）…' : '正在启动官方豆包 CLI 登录…',
+    qrAsset: null,
+    startedAt
+  })
   let output = ''
   let cancelled = false
-  const child = spawn(DOUBAO_EXE, ['login', '--qr=png'], { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] })
+  const child = spawn(DOUBAO_EXE, ['login', '--qr=png'], {
+    windowsHide: true,
+    stdio: ['ignore', 'pipe', 'pipe'],
+    env: cliEnvForRoot(envRoot)
+  })
   loginProcess = child
   const accept = (chunk: Buffer | string): void => {
     output = `${output}${chunk.toString()}`.slice(-16 * 1024)
@@ -1116,7 +1418,14 @@ async function startLogin(): Promise<DoubaoLoginState> {
     if (!source) return
     try {
       const qrAsset = publishQr(source)
-      publishLogin({ state: 'qr', message: '请使用豆包 App 扫描本次官方 CLI 会话二维码。二维码只保存在本机，登录结束即清除。', qrAsset, startedAt })
+      publishLogin({
+        state: 'qr',
+        message: addAccount
+          ? '请使用豆包 App 扫描二维码添加账号；首次添加需扫码一次，不会退出或覆盖当前账号。'
+          : '请使用豆包 App 扫描本次官方 CLI 会话二维码。二维码只保存在本机，登录结束即清除。',
+        qrAsset,
+        startedAt
+      })
     } catch (error) {
       publishLogin({ state: 'failed', message: error instanceof Error ? error.message : String(error), qrAsset: null, startedAt })
       cancelled = true
@@ -1128,6 +1437,8 @@ async function startLogin(): Promise<DoubaoLoginState> {
   child.on('error', (error) => {
     clearLoginQr()
     loginProcess = null
+    if (loginContext === context) loginContext = null
+    cleanupStagingRoot(context)
     publishLogin({ state: 'failed', message: `无法启动官方 CLI 登录：${error.message}`, qrAsset: null, startedAt })
   })
   child.on('close', (code) => {
@@ -1135,9 +1446,11 @@ async function startLogin(): Promise<DoubaoLoginState> {
     loginProcess = null
     if (cancelled || loginState.state === 'cancelled' || loginState.state === 'expired') return
     void (async () => {
-      if (code === 0) await finishLoginSuccess()
+      if (code === 0) await finishLoginSuccess(context, envRoot)
       else {
         clearLoginQr()
+        if (loginContext === context) loginContext = null
+        cleanupStagingRoot(context)
         const expired = /二维码.*(过期|失效)|expired|timed?\s*out/i.test(output)
         publishLogin({
           state: expired ? 'expired' : 'failed',
@@ -1156,13 +1469,71 @@ async function startLogin(): Promise<DoubaoLoginState> {
   return loginState
 }
 
+async function startLogin(): Promise<DoubaoLoginState> {
+  return beginLogin(false)
+}
+
+async function startAddAccountLogin(): Promise<DoubaoLoginState> {
+  if (loginProcess) await stopLogin('cancelled', '已取消上一轮登录。')
+  return beginLogin(true)
+}
+
+async function activateAccount(profileId: string, confirmed = false): Promise<DoubaoAction> {
+  if (!MULTI_ACCOUNT_SUPPORTED) return { ok: false, steps: ['当前平台暂未启用多账号快速切换。'] }
+  if (confirmed !== true) return { ok: false, steps: ['需要面板二次确认后才会切换账号。'] }
+  if (loginProcess) await stopLogin('cancelled', '已取消上一轮登录。')
+  const store = readAccountsStore()
+  const target = store.profiles.find((p) => p.id === profileId)
+  if (!target) return { ok: false, steps: [`未找到账号配置：${profileId}`] }
+  if (store.activeId === target.id) return { ok: true, steps: [`当前已在账号 ${target.userId || target.id}，无需切换。`] }
+
+  const previousActiveId = store.activeId
+  const previousActive = store.profiles.find((p) => p.id === previousActiveId) ?? store.profiles.find((p) => p.id === 'system')
+  await fenceAccountSessions()
+  store.activeId = target.id
+  target.lastUsedAt = Date.now()
+  writeAccountsStore(store)
+  await writeActiveAccountMarker(accountProfileRoot(target))
+  const auth = await readAuth(false)
+  if (auth.state !== 'ok' || !auth.userId || (target.userId && auth.userId !== target.userId)) {
+    store.activeId = previousActiveId
+    writeAccountsStore(store)
+    await writeActiveAccountMarker(accountProfileRoot(previousActive))
+    invalidateAccountState(previousActive?.userId || null)
+    const restored = await readAuth(false)
+    observeAuthUser(restored.userId)
+    return {
+      ok: false,
+      steps: [`切换到账号 ${target.userId || target.id} 失败：${auth.detail || '目标账号会话不可用'}。已恢复原账号；该账号的登录可能已过期，请重新添加该账号。`]
+    }
+  }
+  target.userId = auth.userId
+  try { writeAccountsStore(store) } catch { /* metadata refresh is best effort */ }
+  invalidateAccountState(auth.userId)
+  await run(DOUBAO_EXE, ['model', 'list', '--json'], 60000, activeCliEnv())
+  statusCache = null
+  const next = publishLogin({
+    state: 'signed-in',
+    message: `已快速切换到用户 ${auth.userId}（无需扫码）。旧账号会话已隔离，请新建聊天使用当前账号。`,
+    qrAsset: null,
+    startedAt: null
+  })
+  try { api?.panels.post('doubao.changed', await buildStatus(true)) } catch { /* panel may be closed */ }
+  try { api?.panels.post('doubao.usageChanged', await buildUsage(true)) } catch { /* panel may be closed */ }
+  return {
+    ok: true,
+    steps: [`已快速切换到用户 ${auth.userId}（无需扫码）；旧账号会话已隔离。`, '请在 Orca 中新建聊天继续使用当前账号。'],
+    data: { profileId: target.id, userId: auth.userId, loginMessage: next.message }
+  }
+}
+
 async function switchAccount(): Promise<DoubaoLoginState> {
   if (loginProcess) await stopLogin('cancelled', '已取消上一轮登录。')
   const before = await readAuth(false)
   switchSourceUserId = before.state === 'ok' ? before.userId : lastAuthUserId
   await fenceAccountSessions()
   statusCache = null
-  const result = await run(DOUBAO_EXE, ['logout'], 30000)
+  const result = await run(DOUBAO_EXE, ['logout'], 30000, activeCliEnv())
   if (!result.ok) {
     switchSourceUserId = null
     return publishLogin({
@@ -1179,8 +1550,13 @@ async function switchAccount(): Promise<DoubaoLoginState> {
 export const testHooks = {
   loginState: (): DoubaoLoginState => loginState,
   startLogin,
+  startAddAccountLogin,
   stopLogin,
   switchAccount,
+  activateAccount,
+  accountsStore: readAccountsStore,
+  activeCliEnv,
+  cliEnvForRoot,
   clearLoginQr,
   qrPathFromOutput,
   publishQr,
@@ -1206,12 +1582,23 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('doubao.login.start', async () => startLogin())
   orca.panels.handle('doubao.login.cancel', async () => stopLogin('cancelled', '已取消本次登录；未对现有已登录账号执行退出。'))
   orca.panels.handle('doubao.login.refresh', async () => {
+    const wasAdd = loginContext?.addAccount === true
     if (loginProcess) await stopLogin('cancelled', '正在刷新二维码…')
-    return startLogin()
+    return wasAdd ? startAddAccountLogin() : startLogin()
   })
   orca.panels.handle('doubao.account.switch', async ({ confirmed }) => {
     if (confirmed !== true) throw new Error('换号必须由面板明确确认')
     return switchAccount()
+  })
+  orca.panels.handle('doubao.account.add', async () => startAddAccountLogin())
+  orca.panels.handle('doubao.account.activate', async ({ profileId, confirmed }) => {
+    if (confirmed !== true) throw new Error('切换账号必须由面板明确确认')
+    const result = await activateAccount(profileId, true)
+    if (!result.ok) {
+      try { orca.panels.post('doubao.changed', await buildStatus(true)) } catch { /* panel may be closed */ }
+    }
+    orca.log(result.steps.join(' | '))
+    return result
   })
 
   orca.commands.register('doubao.check', async () => {
@@ -1220,6 +1607,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       `豆包 CLI：${s.cli.exists ? '已安装' : '缺失'}（${s.cli.path}）`,
       `插件：${s.env.pluginVersion}；官方运行时硬链接：${s.runtime.state === 'ok' ? '未发现' : s.runtime.linked.map((item) => `${item.path} nlink=${item.links}`).join('，')}`,
       `登录：${s.auth.state} - ${s.auth.detail}`,
+      `账号配置：${s.accounts.profiles.length} 个；当前 ${s.accounts.profiles.find((p) => p.active)?.userId ?? '未登录'}（${s.accounts.supported ? '支持快速切换' : '仅退出重登'}）`,
       `Shim：${s.shim.exists ? `已安装，${Math.round(s.shim.bytes / 1024)} KB` : '缺失'}（${s.shim.path}）`,
       `桥接：${s.bridge.active ? '已接管 Kimi 槽位' : '未接管'} - ${s.bridge.note}`
     ].join('\n')

@@ -13,6 +13,7 @@ const modelRange = atom<'today' | '30d'>('30d')
 const detailOpen = atom<boolean>(false)
 const login = atom<DoubaoLoginState | null>(null)
 const confirmingSwitch = atom<boolean>(false)
+const confirmingActivate = atom<string | null>(null)
 
 function tone(ok: boolean): 'success' | 'danger' {
   return ok ? 'success' : 'danger'
@@ -51,10 +52,47 @@ async function loginAction(name: 'doubao.login.start' | 'doubao.login.cancel' | 
   }
 }
 
+async function addAccount(): Promise<void> {
+  set(confirmingActivate, null)
+  set(busy, 'account-add')
+  try {
+    set(login, await plugin.request('doubao.account.add'))
+    set(status, await plugin.request('doubao.status', { force: false }))
+  } catch (error) {
+    set(message, `添加账号未完成：${error instanceof Error ? error.message : String(error)}`)
+  } finally {
+    set(busy, null)
+  }
+}
+
+async function activateProfile(profileId: string, label: string): Promise<void> {
+  if (read(confirmingActivate) !== profileId) {
+    set(confirmingActivate, profileId)
+    set(confirmingSwitch, false)
+    set(message, `再点一次确认切换到 ${label}：切换会中断当前豆包 CLI 任务并隔离旧会话；不用重新扫码，但旧聊天不会迁移，请切换成功后新建聊天。`)
+    return
+  }
+  set(confirmingActivate, null)
+  set(busy, `account-activate:${profileId}`)
+  try {
+    set(usage, null)
+    const result = await plugin.request('doubao.account.activate', { profileId, confirmed: true }, { timeoutMs: 60_000 })
+    set(message, result.steps.join('\n'))
+    set(login, await plugin.request('doubao.login.state'))
+    set(status, await plugin.request('doubao.status', { force: true }))
+    set(usage, await plugin.request('doubao.usage', { force: true }))
+  } catch (error) {
+    set(message, `切换账号未完成：${error instanceof Error ? error.message : String(error)}`)
+  } finally {
+    set(busy, null)
+  }
+}
+
 async function switchAccount(): Promise<void> {
   if (!read(confirmingSwitch)) {
     set(confirmingSwitch, true)
-    set(message, '再点一次确认换号：官方 logout 会中断当前豆包 CLI 任务并退出当前账号；随后必须重新扫码。旧聊天不会迁移，请在成功后新建聊天。')
+    set(confirmingActivate, null)
+    set(message, '再点一次确认退出并重登：官方 logout 会中断当前豆包 CLI 任务并退出当前账号，随后必须重新扫码；已添加的其他账号配置仍会保留，可改用“切换”免扫码切换。旧聊天不会迁移，请在成功后新建聊天。')
     return
   }
   set(confirmingSwitch, false)
@@ -371,6 +409,7 @@ export default function Panel() {
   const detail = read(detailOpen)
   const loginInfo = read(login)
   const switchConfirm = read(confirmingSwitch)
+  const activateConfirm = read(confirmingActivate)
   const ready = s !== null && s.bridge.active && s.auth.state === 'ok'
 
   return (
@@ -538,10 +577,67 @@ export default function Panel() {
                   </Button>
                 ) : null}
                 <Button variant="ghost" tone={switchConfirm ? 'danger' : undefined} onPress={() => void switchAccount()} disabled={b !== null}>
-                  {switchConfirm ? '确认退出并换号' : '引导换号'}
+                  {switchConfirm ? '确认退出并重登' : '退出并重登'}
                 </Button>
               </Row>
-              <Text muted size="xs">换号仍需重新扫码；插件不保存、复制或导出登录凭据。取消登录不会退出一个已登录账号。</Text>
+              <Text muted size="xs">退出并重登需要重新扫码；已添加的账号会保留在“账号快速切换”中。插件不读取、复制或导出登录凭据。取消登录不会退出一个已登录账号。</Text>
+            </Stack>
+          </Card>
+
+          <Card title="账号快速切换">
+            <Stack gap="xs">
+              <Text muted size="xs">{s.accounts.note}</Text>
+              {s.accounts.profiles.map((account) => {
+                const label = account.userId ? `用户 ${account.userId}` : account.kind === 'system' ? '默认账号' : '隔离账号'
+                const activating = b === `account-activate:${account.id}`
+                return (
+                  <Row key={account.id} justify="between" align="center" gap="sm">
+                    <Row gap="xs" align="center" wrap>
+                      <Text size="sm">{label}</Text>
+                      {account.active ? <Badge tone="success">当前</Badge> : null}
+                      <Text muted size="xs">{account.kind === 'system' ? '默认目录' : '隔离目录'}</Text>
+                    </Row>
+                    {!account.active && s.accounts.supported ? (
+                      <Row gap="xs" align="center">
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          tone={activateConfirm === account.id ? 'danger' : undefined}
+                          onPress={() => void activateProfile(account.id, label)}
+                          disabled={b !== null || loginInfo?.state === 'starting' || loginInfo?.state === 'qr'}
+                        >
+                          {activating ? '切换中…' : activateConfirm === account.id ? '确认切换' : '切换'}
+                        </Button>
+                        {activateConfirm === account.id ? (
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            onPress={() => {
+                              set(confirmingActivate, null)
+                              set(message, '')
+                            }}
+                            disabled={b !== null}
+                          >
+                            取消
+                          </Button>
+                        ) : null}
+                      </Row>
+                    ) : null}
+                  </Row>
+                )
+              })}
+              {s.accounts.supported ? (
+                <Row gap="xs" wrap align="center">
+                  <Button
+                    variant="ghost"
+                    onPress={() => void addAccount()}
+                    disabled={b !== null || loginInfo?.state === 'starting' || loginInfo?.state === 'qr'}
+                  >
+                    {b === 'account-add' ? '启动中…' : '添加账号'}
+                  </Button>
+                  <Text muted size="xs">首次添加需扫码一次，不会退出当前账号；之后切换免扫码，只需切换本机账号配置目录并隔离旧会话。切换前请先结束当前任务，切换后请新建聊天。</Text>
+                </Row>
+              ) : null}
             </Stack>
           </Card>
 
