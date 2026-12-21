@@ -77,6 +77,12 @@ let usageCache: { at: number; userId: string | null; usage: DoubaoUsage } | null
 let lastAuthUserId: string | null = null
 let usageGeneration = 0
 let accountChangeObserved = false
+let observedAuthUserId: string | null | undefined
+let authProbeStarted = 0
+let authProbeApplied = 0
+let usagePresentationTicket = 0
+let usagePresentationQueue: Promise<void> = Promise.resolve()
+let identityMonitorBusy = false
 let switchSourceUserId: string | null = null
 let loginProcess: ChildProcessByStdio<null, Readable, Readable> | null = null
 let loginTimer: ReturnType<typeof setTimeout> | null = null
@@ -352,15 +358,42 @@ async function readAuth(verify = false): Promise<DoubaoStatus['auth']> {
   }
 }
 
-function observeAuthUser(userId: string | null): boolean {
-  const changed = Boolean(lastAuthUserId && userId && lastAuthUserId !== userId)
-  if (changed) {
+type AuthObservation = {
+  verifiedUserId: string | null
+  transitioned: boolean
+}
+
+function observeAuth(auth: DoubaoStatus['auth']): AuthObservation {
+  const verifiedUserId = auth.state === 'ok' && auth.userId ? auth.userId : null
+  const previous = observedAuthUserId
+  const accountChanged = Boolean(lastAuthUserId && verifiedUserId && lastAuthUserId !== verifiedUserId)
+  const transitioned = previous === undefined ? verifiedUserId === null : previous !== verifiedUserId
+
+  if (transitioned) {
+    statusCache = null
     usageCache = null
     usageGeneration++
-    accountChangeObserved = true
   }
-  if (userId) lastAuthUserId = userId
-  return changed
+  if (accountChanged) accountChangeObserved = true
+  observedAuthUserId = verifiedUserId
+  if (verifiedUserId) lastAuthUserId = verifiedUserId
+
+  if (transitioned) {
+    void withdrawUsageDisplay(auth)
+  }
+  return { verifiedUserId, transitioned }
+}
+
+async function currentActiveAuth(verify = false) {
+  // A slow CLI process may finish after a later probe observed a switch.
+  for (;;) {
+    const sequence = ++authProbeStarted
+    const auth = await readAuth(verify)
+    if (sequence < authProbeApplied) continue
+    authProbeApplied = sequence
+    const observation = observeAuth(auth)
+    return { auth, observation, generation: usageGeneration }
+  }
 }
 
 async function readBridge(shimPath: string): Promise<DoubaoStatus['bridge']> {
@@ -401,8 +434,11 @@ async function buildStatus(force = false): Promise<DoubaoStatus> {
   const cliExists = existsSync(DOUBAO_EXE)
   // Local check, not --verify: the online verify call occasionally answers
   // `conflict` when another process checks at the same time.
-  const auth = await readAuth(false)
-  observeAuthUser(auth.userId)
+  const authProbe = await currentActiveAuth(false)
+  const auth = authProbe.auth
+  if (authProbe.observation.transitioned && authProbe.observation.verifiedUserId) {
+    void pushUsageStatus(true).catch(() => undefined)
+  }
 
   const shimExists = existsSync(shim)
   let bytes = 0
@@ -545,9 +581,56 @@ function staleUsage(): DoubaoUsage {
   )
 }
 
+function unavailableForAuth(auth: DoubaoStatus['auth'], reason?: string): DoubaoUsage {
+  if (reason) return emptyUsage(reason, 'unavailable')
+  if (auth.state === 'ok' && auth.userId) {
+    return emptyUsage('CLI 账号已变化，旧账号额度已撤下，正在核对额度授权。', 'unavailable')
+  }
+  if (auth.state === 'ok' && !auth.userId) {
+    return emptyUsage(
+      `官方 CLI 表示已登录，但没有返回可核对的用户 ID；为避免跨号显示，旧账号额度已撤下。请刷新身份后重试，或使用官方入口：${USAGE_OFFICIAL_PATH}。`,
+      'unavailable'
+    )
+  }
+  if (auth.state === 'failed') {
+    return emptyUsage(`豆包 CLI 尚未登录，旧账号额度已撤下。请先完成登录；${USAGE_OFFICIAL_PATH}。`, 'unauthorized')
+  }
+  return emptyUsage(`暂时无法确认豆包 CLI 登录身份，旧账号额度已撤下：${auth.detail}`, 'unavailable')
+}
+
+function queueUsagePresentation(usage: DoubaoUsage, ticket: number): Promise<void> {
+  usagePresentationQueue = usagePresentationQueue
+    .catch(() => undefined)
+    .then(async () => {
+      if (!api || ticket !== usagePresentationTicket) return
+      const text = usage.ok ? `豆包 ${compact(usage.quota.remaining)}` : '豆包 —'
+      const tone = usage.ok ? (usage.quota.packageUsedPercent >= 95 ? 'danger' : usage.quota.packageUsedPercent >= 80 ? 'warning' : 'success') : 'neutral'
+      const tooltip = usage.ok
+        ? `豆包额度：剩余 ${usage.quota.remaining.toLocaleString()}（${usage.quota.plan}）；套餐 ${usage.quota.packageUsed.toLocaleString()}/${usage.quota.packageTotal.toLocaleString()}（已用 ${Math.round(usage.quota.packageUsedPercent)}%）；赠送剩余 ${usage.quota.giftRemaining.toLocaleString()}；今日 ${usage.spend.today.toFixed(2)} 点`
+        : `豆包额度不可用：${usage.error ?? '未知错误'}`
+      await api.host.call('statusBar.update', { id: 'doubao-quota', text, tone, tooltip }).catch(() => undefined)
+      if (!api || ticket !== usagePresentationTicket) return
+      try {
+        api.panels.post('doubao.usageChanged', usage)
+      } catch {
+        // The panel may be closed; the status bar update is still useful.
+      }
+    })
+  return usagePresentationQueue
+}
+
+async function withdrawUsageDisplay(auth: DoubaoStatus['auth'], reason?: string): Promise<DoubaoUsage> {
+  usageCache = null
+  const usage = unavailableForAuth(auth, reason)
+  const ticket = ++usagePresentationTicket
+  await queueUsagePresentation(usage, ticket)
+  return usage
+}
+
 /** Read the quota pool and recent point-consuming entries. */
-async function buildUsage(force = false): Promise<DoubaoUsage> {
-  const auth = await readAuth(false)
+async function buildUsage(force = false, probe?: Awaited<ReturnType<typeof currentActiveAuth>>): Promise<DoubaoUsage> {
+  const initialAuth = probe ?? await currentActiveAuth(false)
+  const auth = initialAuth.auth
   if (auth.state !== 'ok') {
     const state: DoubaoUsage['state'] = auth.state === 'failed' ? 'unauthorized' : 'failed'
     return emptyUsage(
@@ -557,11 +640,9 @@ async function buildUsage(force = false): Promise<DoubaoUsage> {
       state
     )
   }
-  observeAuthUser(auth.userId)
-  if (!force && usageCache && usageCache.userId === auth.userId && Date.now() - usageCache.at < 5 * 60 * 1000) return usageCache.usage
   if (!auth.userId) {
     return emptyUsage(
-      `官方 CLI 表示已登录，但没有返回可用于同账号校验的用户 ID；为避免跨号显示，插件不会调用旧网页授权。请先点“刷新”重试 CLI 校验；仍无 ID 时请使用官方入口：${USAGE_OFFICIAL_PATH}。`,
+      `官方 CLI 表示已登录，但没有返回可核对的用户 ID；为避免跨号显示，插件不会调用旧网页授权。请先点“刷新”重试 CLI 校验；仍无 ID 时请使用官方入口：${USAGE_OFFICIAL_PATH}。`,
       'unavailable'
     )
   }
@@ -576,13 +657,14 @@ async function buildUsage(force = false): Promise<DoubaoUsage> {
       `插件没有可用的官方机器可读用量授权，不会提取或解密其他应用的登录凭据。请通过官方入口查看：${USAGE_OFFICIAL_PATH}。`,
       'unavailable'
     )
-    usageCache = { at: Date.now(), userId: auth.userId, usage }
+    usageCache = null
     return usage
   }
 
   const cookieSha256 = createHash('sha256').update(cookie).digest('hex')
   const binding = readUsageBinding()
   if (binding && (binding.cliUserId !== auth.userId || binding.cookieSha256 !== cookieSha256)) {
+    usageCache = null
     return emptyUsage(
       `插件自有的旧网页授权已绑定到另一个已验证 CLI 账号（用户 ${binding.cliUserId}），不会跨号复用。当前官方 CLI 没有提供机器可读额度授权；切回该账号后点“重试”可自动恢复，其他账号请使用官方入口：${USAGE_OFFICIAL_PATH}。`,
       'unavailable'
@@ -595,26 +677,29 @@ async function buildUsage(force = false): Promise<DoubaoUsage> {
     )
   }
 
-  const requestGeneration = usageGeneration
+  if (!force && binding && usageCache && usageCache.userId === auth.userId &&
+      Date.now() - usageCache.at < 5 * 60 * 1000) return usageCache.usage
+  // A newer refresh supersedes even a same-user response still in flight.
+  usageCache = null
+  const requestGeneration = ++usageGeneration
   const requestUserId = auth.userId
 
   try {
     const overview = await postUsage('/alice/commerce/sale/subscription/overview/', {}, cookie)
-    if (!binding) {
-      const authorizedUserId = overviewUserId(overview)
+    if (requestGeneration !== usageGeneration) return staleUsage()
+    const authorizedUserId = overviewUserId(overview)
+    if (authorizedUserId !== requestUserId) {
+      usageCache = null
       if (!authorizedUserId) {
         return emptyUsage(
           `额度接口没有返回可与 CLI 用户 ${requestUserId} 核对的账号 ID，因此本次响应已丢弃且不会绑定旧网页授权。当前官方 CLI 没有机器可读额度授权；请点“重试”复核，仍无 ID 时使用官方入口：${USAGE_OFFICIAL_PATH}。`,
           'unavailable'
         )
       }
-      if (authorizedUserId !== requestUserId) {
-        return emptyUsage(
-          `额度授权属于用户 ${authorizedUserId}，与当前已验证 CLI 用户 ${requestUserId} 不一致；旧号响应已丢弃。请切回授权所属账号后点“重试”，或使用官方入口：${USAGE_OFFICIAL_PATH}。`,
-          'unavailable'
-        )
-      }
-      writeUsageBinding(requestUserId, cookieSha256)
+      return emptyUsage(
+        `额度授权属于用户 ${authorizedUserId}，与当前已验证 CLI 用户 ${requestUserId} 不一致；旧号响应已丢弃。请切回授权所属账号后点“重试”，或使用官方入口：${USAGE_OFFICIAL_PATH}。`,
+        'unavailable'
+      )
     }
     const timelineEntries: any[] = []
     let cursor: string | null = null
@@ -760,14 +845,22 @@ async function buildUsage(force = false): Promise<DoubaoUsage> {
       },
       tokenNote: TOKEN_NOTE
     }
-    const finalAuth = await readAuth(false)
-    observeAuthUser(finalAuth.userId)
+    const finalProbe = await currentActiveAuth(false)
+    if (api && finalProbe.observation.transitioned && finalProbe.observation.verifiedUserId) {
+      void pushUsageStatus(true).catch(() => undefined)
+    }
+    const finalAuth = finalProbe.auth
     if (
       usageGeneration !== requestGeneration ||
       finalAuth.state !== 'ok' ||
       !requestUserId ||
       finalAuth.userId !== requestUserId
     ) return staleUsage()
+    if (readFileSync(USAGE_COOKIE, 'utf8').trim() !== cookie) {
+      usageCache = null
+      return staleUsage()
+    }
+    if (!binding) writeUsageBinding(requestUserId, cookieSha256)
     usageCache = { at: Date.now(), userId: auth.userId, usage }
     return usage
   } catch (error) {
@@ -780,26 +873,19 @@ async function buildUsage(force = false): Promise<DoubaoUsage> {
       state
     )
     // Failures are cached for a minute only, so a refreshed Cookie shows up soon.
+    if (requestGeneration !== usageGeneration) return staleUsage()
     usageCache = { at: Date.now() - 4 * 60 * 1000, userId: auth.userId, usage }
     return usage
   }
 }
 
 async function pushUsageStatus(force = false): Promise<DoubaoUsage> {
-  const usage = await buildUsage(force)
-  if (!api) return usage
-  const text = usage.ok ? `豆包 ${compact(usage.quota.remaining)}` : '豆包 —'
-  const tone = usage.ok ? (usage.quota.packageUsedPercent >= 95 ? 'danger' : usage.quota.packageUsedPercent >= 80 ? 'warning' : 'success') : 'neutral'
-  const tooltip = usage.ok
-    ? `豆包额度：剩余 ${usage.quota.remaining.toLocaleString()}（${usage.quota.plan}）；套餐 ${usage.quota.packageUsed.toLocaleString()}/${usage.quota.packageTotal.toLocaleString()}（已用 ${Math.round(usage.quota.packageUsedPercent)}%）；赠送剩余 ${usage.quota.giftRemaining.toLocaleString()}；今日 ${usage.spend.today.toFixed(2)} 点`
-    : `豆包额度不可用：${usage.error ?? '未知错误'}`
-  await api.host.call('statusBar.update', { id: 'doubao-quota', text, tone, tooltip }).catch(() => undefined)
-  try {
-    api.panels.post('doubao.usageChanged', usage)
-  } catch {
-    // The panel may be closed; the status bar update is still useful.
-  }
-  return usage
+  const probe = await currentActiveAuth(false)
+  if (probe.generation !== usageGeneration) return staleUsage()
+  const ticket = ++usagePresentationTicket
+  const usage = await buildUsage(force, probe)
+  await queueUsagePresentation(usage, ticket)
+  return ticket === usagePresentationTicket ? usage : staleUsage()
 }
 
 /** Directory policy: plugins must not write Orca's private profile-state.db.
@@ -1047,7 +1133,7 @@ function publishQr(source: string): string {
 }
 
 async function finishLoginSuccess(): Promise<DoubaoLoginState> {
-  const auth = await readAuth(true)
+  const { auth } = await currentActiveAuth(true)
   if (auth.state !== 'ok') {
     return publishLogin({
       state: 'failed',
@@ -1060,7 +1146,6 @@ async function finishLoginSuccess(): Promise<DoubaoLoginState> {
   clearLoginQr()
   statusCache = null
   usageCache = null
-  observeAuthUser(auth.userId)
   const switched = Boolean(switchSourceUserId && auth.userId && switchSourceUserId !== auth.userId)
   switchSourceUserId = null
   const next = publishLogin({
@@ -1070,7 +1155,7 @@ async function finishLoginSuccess(): Promise<DoubaoLoginState> {
     startedAt: loginState.startedAt
   })
   try { api?.panels.post('doubao.changed', await buildStatus(true)) } catch { /* panel may be closed */ }
-  try { api?.panels.post('doubao.usageChanged', await buildUsage(true)) } catch { /* panel may be closed */ }
+  if (api) await pushUsageStatus(true)
   return next
 }
 
@@ -1161,6 +1246,7 @@ async function switchAccount(): Promise<DoubaoLoginState> {
   const before = await readAuth(false)
   switchSourceUserId = before.state === 'ok' ? before.userId : lastAuthUserId
   await fenceAccountSessions()
+  await withdrawUsageDisplay(before, '正在切换豆包账号，旧账号额度已撤下。')
   statusCache = null
   const result = await run(DOUBAO_EXE, ['logout'], 30000)
   if (!result.ok) {
@@ -1175,6 +1261,19 @@ async function switchAccount(): Promise<DoubaoLoginState> {
   return startLogin()
 }
 
+async function checkActiveIdentity(): Promise<void> {
+  if (identityMonitorBusy) return
+  identityMonitorBusy = true
+  try {
+    const probe = await currentActiveAuth(false)
+    if (probe.observation.transitioned && probe.observation.verifiedUserId) {
+      await pushUsageStatus(true)
+    }
+  } finally {
+    identityMonitorBusy = false
+  }
+}
+
 /** Narrow integration hooks for the repository's fake-CLI tests. */
 export const testHooks = {
   loginState: (): DoubaoLoginState => loginState,
@@ -1186,6 +1285,8 @@ export const testHooks = {
   publishQr,
   readAuth,
   buildUsage,
+  pushUsageStatus,
+  checkActiveIdentity,
   runtimeHealth,
   fenceAccountSessions
 }
@@ -1193,15 +1294,7 @@ export const testHooks = {
 export default function activate(orca: OrcaWorkerApi): void {
   api = orca
   orca.panels.handle('doubao.status', async (input) => buildStatus(input?.force === true))
-  orca.panels.handle('doubao.usage', async (input) => {
-    const usage = await buildUsage(input?.force === true)
-    try {
-      orca.panels.post('doubao.usageChanged', usage)
-    } catch {
-      // No panel is subscribed right now.
-    }
-    return usage
-  })
+  orca.panels.handle('doubao.usage', async (input) => pushUsageStatus(input?.force === true))
   orca.panels.handle('doubao.login.state', async () => loginState)
   orca.panels.handle('doubao.login.start', async () => startLogin())
   orca.panels.handle('doubao.login.cancel', async () => stopLogin('cancelled', '已取消本次登录；未对现有已登录账号执行退出。'))
@@ -1266,7 +1359,12 @@ export default function activate(orca: OrcaWorkerApi): void {
   }
   const usageTimer = setInterval(() => void pushUsageStatus(false).catch(() => undefined), 10 * 60 * 1000)
   usageTimer.unref?.()
-  disposers.push(() => clearInterval(usageTimer))
+  // External `doubao login/logout` has no plugin event. A lightweight identity
+  // probe closes that gap: on any unknown or changed identity the old quota is
+  // withdrawn, and only a newly verified user may trigger a forced refresh.
+  const identityTimer = setInterval(() => void checkActiveIdentity().catch(() => undefined), 5000)
+  identityTimer.unref?.()
+  disposers.push(() => clearInterval(identityTimer))
 
   orca.panels.handle('doubao.install', async () => {
     const result = await patchOverride(join(await shimDir(), SHIM_NAME))
@@ -1340,6 +1438,11 @@ export async function deactivate(): Promise<void> {
   loginProcess = null
   clearLoginQr()
   api = null
+  usageGeneration++
+  usagePresentationTicket++
+  observedAuthUserId = undefined
+  lastAuthUserId = null
+  accountChangeObserved = false
   statusCache = null
   usageCache = null
 }
