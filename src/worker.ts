@@ -1078,7 +1078,6 @@ async function buildUsage(force = false, probe?: Awaited<ReturnType<typeof curre
     return usage
   }
 
-  const cookieSha256 = createHash('sha256').update(cookie).digest('hex')
   if (!fromVault && binding && binding.cliUserId !== auth.userId) {
     // Cross-account switch: try THIS account's own previously verified cookie slot.
     const vaultCookie = readVaultCookieForUser(auth.userId)
@@ -1305,16 +1304,13 @@ async function buildUsage(force = false, probe?: Awaited<ReturnType<typeof curre
         return staleUsage()
       }
     } else {
-      try {
-        if (readFileSync(USAGE_COOKIE, 'utf8').trim() !== cookie) {
-          usageCache = null
-          return staleUsage()
-        }
-      } catch {
+      let diskCookie = ''
+      try { diskCookie = readFileSync(USAGE_COOKIE, 'utf8').trim() } catch { diskCookie = '' }
+      if (diskCookie !== cookie) {
         usageCache = null
         return staleUsage()
       }
-      writeUsageBinding(requestUserId, createHash('sha256').update(cookie).digest('hex'))
+      if (!binding) writeUsageBinding(requestUserId, createHash('sha256').update(cookie).digest('hex'))
     }
     accountChangeObserved = false
     usageCache = { at: Date.now(), userId: requestUserId, usage }
@@ -1997,6 +1993,7 @@ function startLoginInternal(forceRestart: boolean): DoubaoLoginState {
   loginProcess = null
   if (previousChild) void killLoginChild(previousChild)
   modelRefreshGeneration++
+  statusCache = null
   clearLoginQr()
   const startedAt = Date.now()
   publishLogin({ state: 'starting', message: '正在启动官方豆包 CLI 登录并获取二维码…', qrAsset: null, startedAt })

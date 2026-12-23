@@ -153,8 +153,23 @@ While the worker is active, it checks local CLI identity every five seconds
 (skipping while login/QR is active and treating transient `conflict`/timeout as
 `unknown` rather than an account switch). A confirmed identity change or
 logout clears the quota cache and withdraws the old values from the panel and
-status bar. Every fresh overview re-verifies cookie ownership, and an in-flight
-response superseded by a newer generation cannot restore stale values.
+status bar. Every cache lookup checks the CLI identity and authorization
+fingerprint. Every fresh authorization re-verifies cookie ownership via the
+official passport endpoint and matches the overview account ID whenever
+overview includes one. A late response superseded by a newer generation or
+identity change cannot restore discarded values.
+
+Only when the plugin-owned authorization's `user_id` (verified via official
+passport `user_id`, and matched against overview `user_id` when present) equals
+the verified CLI user does the plugin store that CLI user ID and a SHA-256
+fingerprint of the plugin-owned authorization. A same-account CLI re-login can
+then resume quota reads while that authorization and its fingerprint remain
+unchanged, and returning to a previously verified account A after B automatically
+restores A's own archived slot from plugin-owned `usage-accounts/<userId>.json`
+without overwriting another account's primary cookie file. The plugin does not
+extract, decrypt, refresh, or automatically renew a Cookie. A different CLI
+account can never see the old account's numbers: cross-account reuse is refused
+and any in-flight response from before a switch is discarded.
 
 After switching to a different CLI account, the old web authorization naturally
 belongs to the previous account and is refused rather than replayed across

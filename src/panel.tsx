@@ -78,7 +78,9 @@ async function switchAccount(): Promise<void> {
   set(login, { state: 'starting', message: '正在退出旧账号并准备登录二维码…', qrAsset: null, startedAt: Date.now() })
   set(message, '正在换号：后台会自动等待豆包登录服务恢复并生成二维码，无需重复点击；二维码出现后请在约 60 秒内用豆包 App 扫码。')
   try {
-    set(login, await plugin.request('doubao.account.switch', { confirmed: true }, { timeoutMs: 30_000 }))
+    withdrawUsage()
+    set(login, await plugin.request('doubao.account.switch', { confirmed: true }, { timeoutMs: 120_000 }))
+    set(status, await plugin.request('doubao.status', { force: true }))
   } catch (error) {
     set(message, `换号请求未完成：${error instanceof Error ? error.message : String(error)}。可在下方查看登录状态或点“登录 CLI”。`)
   } finally {

@@ -28,6 +28,7 @@ let overviewStarted = null
 let markOverviewStarted = null
 let overviewUserId = '84'
 let passportOwnerId
+let overviewOmitsUserId = false
 
 function json(data) {
   return new Response(JSON.stringify({ code: 0, data }), {
@@ -52,6 +53,7 @@ globalThis.fetch = async (url) => {
     // Official overview response has no user_id at data root (real Doubao shape).
     void responseId
     return json({
+      ...(overviewOmitsUserId ? {} : { user_id: responseId }),
       current_subscription: { display: { short_name: 'Test' }, merchant_user_id: '90000000000001' },
       quota_balance_overview: {
         total_remaining_amount: '8',
@@ -287,7 +289,17 @@ try {
   const backOnB = await testHooks.buildUsage(true)
   assert.equal(backOnB.ok, true, JSON.stringify(backOnB))
   passportOwnerId = undefined
-  passportOwnerId = undefined
+
+  // Real Doubao overview omits user_id at data root: passport user_id check plus
+  // cookie fingerprint binding still authorizes the matching account safely.
+  overviewOmitsUserId = true
+  process.env.FAKE_AUTH_USER_ID = '42'
+  overviewUserId = '42'
+  const omitsId = await testHooks.buildUsage(true)
+  assert.equal(omitsId.ok, true, JSON.stringify(omitsId))
+  overviewOmitsUserId = false
+  process.env.FAKE_AUTH_USER_ID = '84'
+  overviewUserId = '84'
 
   console.log('usage identity binding, passport user_id verification, explicit cookie binding, external/profile switch withdrawal, unknown identity, in-flight fencing and no-Python non-default config passed')
 } finally {
