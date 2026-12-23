@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 
@@ -27,6 +27,8 @@ let releaseOverview = null
 let overviewStarted = null
 let markOverviewStarted = null
 let overviewUserId = '84'
+let passportOwnerId
+let overviewOmitsUserId = false
 
 function json(data) {
   return new Response(JSON.stringify({ code: 0, data }), {
@@ -36,13 +38,23 @@ function json(data) {
 }
 
 globalThis.fetch = async (url) => {
-  if (String(url).includes('/subscription/overview/')) {
+  const target = String(url)
+  if (target.includes('/passport/account/info/v2')) {
+    const owner = passportOwnerId !== undefined ? passportOwnerId : overviewUserId
+    return new Response(JSON.stringify({
+      message: 'success',
+      data: owner ? { user_id: owner, user_id_str: owner } : {}
+    }), { status: 200, headers: { 'content-type': 'application/json' } })
+  }
+  if (target.includes('/subscription/overview/')) {
     const responseId = overviewUserId
     markOverviewStarted?.()
     if (holdOverview) await new Promise((resolveWait) => { releaseOverview = resolveWait })
+    // Official overview response has no user_id at data root (real Doubao shape).
+    void responseId
     return json({
-      user_id: responseId,
-      current_subscription: { display: { short_name: 'Test' } },
+      ...(overviewOmitsUserId ? {} : { user_id: responseId }),
+      current_subscription: { display: { short_name: 'Test' }, merchant_user_id: '90000000000001' },
       quota_balance_overview: {
         total_remaining_amount: '8',
         top_items: [{ display_name: 'Test', total_amount: '10', used_amount: '2', used_percent: 20 }],
@@ -50,7 +62,7 @@ globalThis.fetch = async (url) => {
       }
     })
   }
-  if (String(url).includes('/usage/timeline/')) return json({ entries: [], has_more: false })
+  if (target.includes('/usage/timeline/')) return json({ entries: [], has_more: false })
   throw new Error(`unexpected fetch: ${url}`)
 }
 
@@ -234,7 +246,62 @@ try {
   assert.equal(posts.filter((entry) => entry.event === 'doubao.usageChanged').at(-1).payload.ok, false)
   process.env.PATH = oldPath
 
-  console.log('usage identity binding, external/profile switch withdrawal, unknown identity, in-flight fencing and no-Python non-default config passed')
+  // Explicit cookie binding via doubao.usage.cookie.set: mismatched cookie is
+  // rejected without touching the file; matching cookie (with "Cookie: " header
+  // prefix pasted) is normalized, bound and restores quota.
+  process.env.FAKE_AUTH_USER_ID = '42'
+  overviewUserId = '42'
+  passportOwnerId = '54349476678044'
+  const savedBefore = readFileSync(cookie, 'utf8')
+  const rejectedSet = await handlers.get('doubao.usage.cookie.set')({ cookie: 'Cookie: sessionid=belongs-to-other-account' })
+  assert.equal(rejectedSet.ok, false)
+  assert.equal(readFileSync(cookie, 'utf8'), savedBefore, 'mismatched cookie must never overwrite plugin cookie file')
+  const invalidSet = await handlers.get('doubao.usage.cookie.set')({ cookie: 'not-a-cookie' })
+  assert.equal(invalidSet.ok, false)
+  assert.equal(readFileSync(cookie, 'utf8'), savedBefore)
+
+  process.env.FAKE_AUTH_USER_ID = '84'
+  overviewUserId = '84'
+  passportOwnerId = '84'
+  const savedOk = await handlers.get('doubao.usage.cookie.set')({ cookie: 'Cookie: sessionid=account-84-web-cookie' })
+  assert.equal(savedOk.ok, true, savedOk.error)
+  assert.equal(readFileSync(cookie, 'utf8').trim(), 'sessionid=account-84-web-cookie')
+  const binding84 = JSON.parse(readFileSync(join(usageRoot, 'doubao-usage-binding.json'), 'utf8'))
+  assert.equal(binding84.cliUserId, '84')
+  assert.equal(lastQuotaStatus()?.text ?? '', '豆包 8')
+
+  // Per-account vault restore: A (42) and B (84) were both verified and archived.
+  // Switching back to A must reuse A's archived cookie (without rewriting the
+  // primary doubao-cookie.txt owned by B) and never show B's quota on A.
+  passportOwnerId = undefined
+  const primaryBeforeSwitch = readFileSync(cookie, 'utf8')
+  assert.ok(existsSync(join(usageRoot, 'usage-accounts', '42.json')))
+  assert.ok(existsSync(join(usageRoot, 'usage-accounts', '84.json')))
+  process.env.FAKE_AUTH_USER_ID = '42'
+  overviewUserId = '42'
+  const backOnA = await testHooks.buildUsage(true)
+  assert.equal(backOnA.ok, true, JSON.stringify(backOnA))
+  assert.equal(readFileSync(cookie, 'utf8'), primaryBeforeSwitch, 'vault restore must not overwrite primary cookie file')
+  assert.equal(backOnA.quota.remaining, 8, `expected A quota remaining 8, got ${JSON.stringify(backOnA.quota)}`)
+
+  process.env.FAKE_AUTH_USER_ID = '84'
+  overviewUserId = '84'
+  const backOnB = await testHooks.buildUsage(true)
+  assert.equal(backOnB.ok, true, JSON.stringify(backOnB))
+  passportOwnerId = undefined
+
+  // Real Doubao overview omits user_id at data root: passport user_id check plus
+  // cookie fingerprint binding still authorizes the matching account safely.
+  overviewOmitsUserId = true
+  process.env.FAKE_AUTH_USER_ID = '42'
+  overviewUserId = '42'
+  const omitsId = await testHooks.buildUsage(true)
+  assert.equal(omitsId.ok, true, JSON.stringify(omitsId))
+  overviewOmitsUserId = false
+  process.env.FAKE_AUTH_USER_ID = '84'
+  overviewUserId = '84'
+
+  console.log('usage identity binding, passport user_id verification, explicit cookie binding, external/profile switch withdrawal, unknown identity, in-flight fencing and no-Python non-default config passed')
 } finally {
   try { await worker.deactivate() } catch {}
   rmSync(root, { recursive: true, force: true })

@@ -25,6 +25,9 @@ export type DoubaoStatus = {
     override: string | null
     active: boolean
     note: string
+    /** Preferred model for the current account snapshot (mapped from last user choice). */
+    targetModelId: string | null
+    targetModelName: string | null
   }
   effort: {
     current: string
@@ -104,6 +107,8 @@ declare module 'orca' {
     'doubao.logs': { input: { lines?: number }; output: { text: string } }
     /** Doubao subscription quota and recent point spend. */
     'doubao.usage': { input: { force?: boolean }; output: DoubaoUsage }
+    /** Explicitly replace the plugin-owned web quota Cookie after verifying it belongs to the current CLI user. */
+    'doubao.usage.cookie.set': { input: { cookie: string }; output: DoubaoUsage }
     /** Write the reasoning effort the shim applies before the next prompt. */
     'doubao.effort.set': { input: { effort: string }; output: DoubaoAction }
     /** Current official CLI login flow and its temporary QR asset, if any. */
