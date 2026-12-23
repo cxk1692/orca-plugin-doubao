@@ -7,6 +7,7 @@
 | 0.3.12 | Approved in the original review; some catalog mirrors still resolve here | Predates the 0.4 account-neutral startup and can leave an already-running, account-specific session alive after a CLI login change. |
 | 0.4.0 / 0.4.1 | Superseded by 0.4.2 | Starts without an account-specific `--model`, retries one rejected explicit model once, and refreshes the official model list after guided login. |
 | 0.4.2 | Published only after the pinned Windows x64 and macOS arm64 artifact bytes pass CI and checksum verification | Adds account-generation fencing, quota request generations/account binding, hard-link diagnosis, safe build paths, and source-pinned v0.4.2 asset digests. |
+| 0.4.3 | Built from exact pinned Windows x64 and macOS arm64 CI artifacts and verified by `release.yml` | Fixes guided switch redundancy logout, transient-auth handling, lock/QR auto-retry and unique QR assets; reloads account model catalogs without `copilot` slot overrides; archives verified quota per user ID while strictly refusing cross-account reuse. |
 
 The source tree and a released native shim are separate artifacts. A new native
 shim behavior is not installed from a release until both platform assets are
