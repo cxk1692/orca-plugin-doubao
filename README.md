@@ -51,59 +51,126 @@ The panel's **Login CLI** button runs the official command:
 doubao login --qr=png
 ```
 
-It renders the temporary PNG produced for that exact local CLI login process.
-The QR is never uploaded or logged, and the plugin deletes its local display
-copy after success, cancellation, failure, timeout, or worker shutdown. A
-second click cannot start a duplicate login; expired QRs can be refreshed.
+It renders the temporary PNG produced for that exact local CLI login process
+(parsing `QR_IMAGE=` or `QR code:` paths). The worker starts the flow in the
+background and returns a `starting` state immediately, so the panel never hangs
+a request for minutes; a 2-second in-memory `doubao.login.state` poll in the
+panel guarantees the QR still renders if a push event is missed. Each QR is
+saved under a brand-new local file name (Orca caches `<Image>` by path) and
+deleted after success, cancellation, expiry, or worker shutdown. Before the
+PNG exists on disk the worker retries reading it instead of killing the CLI.
 
-If the CLI is already signed in, **Login CLI** never logs it out. **Guided
-account switch** requires a second explicit confirmation because the official
-CLI supports only one active account and switching still requires a fresh QR
-login. Its official `logout` interrupts running Doubao CLI tasks. After the new
-login succeeds, the plugin verifies the account, refreshes `model list`, and
-clears the old in-memory quota cache. Before the logout begins it also changes
-a non-secret account-generation marker. Every running shim watches that marker:
-on change it exits and stops only the CLI child it created, so an old
-conversation cannot cross accounts while the QR flow is in progress. Open a
-new chat after switching. The plugin never stores or copies login credentials.
+The official `login` flow depends on the shared Doubao CLI service, which
+`logout` tears down. Because official `login` has no QR during that restart
+window and transiently exits with `conflict` / code 7, the worker retries
+transient pre-QR failures automatically within a bounded budget (~3 minutes),
+honours a scan window matching the official ~60-second QR lifetime, and keeps
+identity (`auth status`) polling paused while login/QR is active so probes do
+not trigger IPC `conflict`. Cancel works immediately even during retry backoff,
+and **Refresh QR** always starts a clean login run.
 
-## Models and invalid-model recovery
+If the CLI is already signed in, **Login CLI** never logs it out on its own;
+official `login` preserves an existing session and reports it without
+short-circuiting `switchAccount`. **Guided account switch** requires a second
+explicit confirmation because the official CLI supports only one active
+account and switching requires a fresh QR login. Its official `logout`
+interrupts running Doubao CLI tasks; the plugin runs `logout` first, then
+changes the non-secret account-generation marker (so Orca does not reconnect
+ACP clients into the service while `logout` tears it down). Every running shim
+watches that marker: on change it exits and stops only the CLI child it
+created. After the new login succeeds, the plugin verifies the account online,
+refreshes `model list`, and refreshes quota. Open a new chat after switching.
+The plugin never reads, stores, or copies login credentials.
 
-The shim no longer pins an account-specific model id. With no explicit setting
-it starts `doubao acp serve` without `--model`, letting the signed-in account
-choose its own default.
+## Models and automatic refresh after account switch
 
-An explicit model can still be set in `doubao-acp-model.txt` beside the shim or
-with `DOUBAO_ACP_MODEL`. If that model is no longer available after an account
-or plan change, the shim records one diagnostic and retries exactly once
-without `--model`. It never loops on the rejected id.
+After a verified login or an account change, the plugin runs
+`doubao model list --json` for the signed-in account and writes a non-secret,
+account-bound snapshot `doubao-acp-account-models.json` beside the shim. The
+snapshot supplies the ACP `availableModels` catalog Orca displays and maps
+preferences across accounts; it does **not** force its `selectedModelId` into
+`acp serve --model` on every launch (official `session/new` otherwise reverts to
+the account default on each new session anyway).
 
-Reasoning effort selected by Orca is written to
-`doubao-acp-effort.txt` beside the shim and reapplied before the next prompt.
+The shim distinguishes an explicit override from the user's remembered choice:
+an explicit override in `doubao-acp-model.txt` or `DOUBAO_ACP_MODEL` (`-` disables
+it) is passed as `--model` (and retried once without `--model` if the CLI rejects
+it at startup). Otherwise the shim resolves `doubao-acp-last-model.txt` (written
+only when a model selection succeeds) against the current account's catalog by
+ID then display name, and before a prompt sends a synthetic
+`session/set_config_option` only when the session's `currentModelId` differs.
+Successful `session/set_config_option` / `session/set_model` calls also update
+`last-model.txt` and the local snapshot's `selectedModelId` atomically (leaving
+its fingerprint/version unchanged so model picks do not restart agents), so
+restarts and other chats inherit the user's real last choice rather than the
+account default.
+
+Model requests from Orca that still carry a model ID from another account (or a
+retired ID) are remapped to a valid current-account model and forwarded to the
+CLI instead of being rejected locally with `-32602`; CLI `Unknown model` /
+`Invalid model` errors on a switch fall back gracefully to the current model.
+`session/new` responses keep the CLI's real `currentModelId` and replace only
+`availableModels`, so the picker never lies about what the session is running.
+
+If the identity cannot be verified, the account is switching, `userId` on the
+snapshot differs from the newly verified CLI account, or `model list` fails,
+the snapshot is cleared before reuse instead of serving another account's
+models. Shims never apply a remembered model ID when no verified catalog
+snapshot exists.
+
+Reasoning effort explicitly selected for a session by Orca (or passed via
+`--effort` / `--reasoning-effort`) is remembered for that session and written to
+`doubao-acp-effort.txt` beside the shim. Panel edits to `doubao-acp-effort.txt`
+made while a shim process is running take precedence on that session's next
+prompt; the value already in the file when a shim process starts is only a
+baseline and never overrides a new session's own effort (including when Orca
+skips an effort RPC because the session already reports the target effort).
+### Model selection and `--model` limits
+
+Orca's `kimi` launch catalog rejects launch-time `--model` itself
+(`Agent kimi does not support launch-time model selection`), before the shim
+runs. The bridge therefore does **not** take over any other agent slot (such as
+`copilot`): within the bridged `kimi` slot, new ACP sessions keep the user's last
+explicit model selection when it resolves in the current account's catalog, map
+by display name across accounts, and otherwise follow the current account's
+default/current model. Pick a model or effort inside an Orca chat's model menu.
+Model IDs must be real IDs from the current account's catalog, not display names.
+
 The plugin does not patch Orca's model catalog or locale files.
 
 ## Quota and usage
 
-Existing installations with a previously authorized plugin-owned
-`doubao-cookie.txt` keep the detailed quota and timeline display. Version 0.4.0
-does not add, run, or document any Cookie extraction, decryption, copy/paste, or
-replay mechanism.
+Detailed quota and timeline display uses the plugin-owned `doubao-cookie.txt`.
+The plugin never extracts, decrypts, or copies browser cookies or official CLI
+session credentials. Because official `overview` and `timeline` responses do
+not include a `user_id`, the worker verifies the cookie's owner through the
+official account-info endpoint (`accounts.doubao.com/passport/account/info/v2/`),
+reading only `data.user_id` / `user_id_str` and discarding all other fields. A
+quota request runs only when that verified cookie user ID equals the verified
+CLI user ID (and the stored SHA-256 + `cliUserId` binding, when present, matches).
 
-Only when the quota response includes an account ID equal to the verified CLI
-user does the plugin store that CLI user ID and a SHA-256 fingerprint of the
-plugin-owned authorization. A same-account CLI re-login can then resume quota
-reads only while that authorization and its fingerprint remain unchanged. The
-plugin does not extract, refresh, or automatically renew a Cookie. A different
-CLI account cannot reuse the old authorization, and a request that was already
-in flight when the account changed is discarded instead of entering the new
-account's cache. The official CLI currently provides no documented
-machine-readable quota authorization, so an unbound, changed, unidentifiable,
-or mismatched authorization is reported with a retry button and the official
-page rather than guessed or replayed.
+While the worker is active, it checks local CLI identity every five seconds
+(skipping while login/QR is active and treating transient `conflict`/timeout as
+`unknown` rather than an account switch). A confirmed identity change or
+logout clears the quota cache and withdraws the old values from the panel and
+status bar. Every fresh overview re-verifies cookie ownership, and an in-flight
+response superseded by a newer generation cannot restore stale values.
 
-When no supported machine-readable authorization is available, the panel now
-falls back clearly instead of sending users to an administrator/Python/profile-
-specific refresh script. It points to the official route:
+After switching to a different CLI account, the old web authorization naturally
+belongs to the previous account and is refused rather than replayed across
+accounts. To bind web quota for the current account, open **更新额度授权 Cookie**
+in the panel, sign in to `doubao.com` in a browser under the same user ID as the
+CLI, paste the cookie (a `Cookie: ...` header line is accepted), and click save.
+The plugin checks `user_id` with the official endpoint first and writes the
+plugin-owned file only on a match.
+
+Verified cookies that you explicitly saved are also archived per `user_id`
+under plugin-owned `usage-accounts/<userId>.json` (mode 0600, removed by cleanup).
+When switching A -> B -> A, a previously verified cookie for A's `user_id` is
+restored automatically; every fresh overview still re-verifies passport
+`user_id` against the live CLI `user_id` before showing numbers. A cookie file
+whose contents were externally changed or replaced is never silently inherited
+from the archive. Alternatively the official page remains authoritative:
 
 ```text
 Doubao web or desktop -> Settings -> Subscribe to Doubao Pro
@@ -179,6 +246,27 @@ The tagged plugin source contains no binary or archive. CI builds and tests the
 Windows and macOS shims separately; the manual release workflow publishes both
 assets only after both jobs and their SHA-256 checks pass.
 
+## v0.4.3
+
+- Fix guided account switch and QR login against real Doubao CLI 2.38.x behavior:
+  recognize real login-lock and shared-service recovery messages (`登录会话正被其他
+  CLI 进程使用`, online re-verification failures, service warm-up timeouts) as
+  transient and retry within budget; never retry explicit phone rejection.
+- Auto-refresh expired or dropped QR codes instead of leaving the panel stuck on
+  a dead/expired code; verify full PNG (`IHDR` + `IEND`) before publishing so
+  half-written files are never shown; give login verification a bounded
+  shared-service warm-up window and never leave `switchInProgress` stuck.
+- Skip redundant `logout` when the CLI is already logged out and refuse to
+  restart an in-progress guided switch that already has a live QR on screen.
+- Stop pinning previous-account models after switching: clear another
+  account's snapshot immediately, rebase `last-model.txt` to the resolved
+  current-account model ID, never apply `last-model` without a verified catalog,
+  reload changed snapshots in long-running shims, and stop retrying a model sync
+  that the CLI rejects. Never pin another account's model on sessions.
+- Archive explicitly verified web quota cookies per verified `user_id` so
+  returning to an account restores its own quota automatically while keeping
+  strict anti-cross-account binding and live passport checks.
+
 ## v0.4.2
 
 - Fence already-running current shims before a guided account logout, stopping
@@ -221,6 +309,10 @@ assets only after both jobs and their SHA-256 checks pass.
 
 - Orca currently has no plugin contribution for a new chat provider, so the tab
   still says **Kimi**.
+- `worker-start --agent kimi --model ...` is rejected by Orca's own model
+  catalog regardless of the plugin shim. Select the model inside a chat's model
+  menu, or let the bridge restore/map your previous model choice on the current
+  account automatically.
 - The official Doubao CLI supports one active account. Account switching still
   requires logout and a new QR scan; saved multi-account profiles are not
   available through its documented interface.

@@ -27,6 +27,7 @@ extern char **environ;
 #include <stdlib.h>
 #include <stdint.h>
 #include <errno.h>
+#include <wchar.h>
 
 /* Orca <-> Doubao ACP shim
  *  - answers Orca's "--version" probe (Kimi chats need >= 2.5.0)
@@ -337,11 +338,16 @@ static int gModelCount = 0;
    reply is turned into a success so the turn is not lost. kind: 1 =
    session/set_config_option(model), 2 = session/set_model. */
 #define MODEL_REQ_CAP 16
-static struct { char id[64]; int kind; } gModelReq[MODEL_REQ_CAP];
+static struct { char id[64]; int kind; char model[MODEL_ID_LEN]; } gModelReq[MODEL_REQ_CAP];
 /* Orca's launch permission mode. Doubao advertises ACP modes, while Orca compares
    its own full-access/auto/ask value against the child's currentModeId. Advertise
    the Orca value so a Kimi chat is not evicted as "outgrown" on its first message. */
 static char gMode[32] = "auto";
+static char gModeReply[32] = "auto"; /* ACP mode configOption currentValue echoed to Orca */
+static char gPermMode[32] = "auto"; /* allow_all (permissions) configOption currentValue echoed to Orca */
+static char gSessionEffort[32] = ""; /* explicit session effort target (argv or native effort set) */
+static char gLastSynthEffort[32] = ""; /* target of the in-flight synthetic effort set */
+static char gShimWrittenEffort[32] = ""; /* last effort value the shim itself wrote to effort.txt */
 static char gSessionId[128] = "";
 static char gCwd[512] = "";
 /* Transparent prompt recovery: the shared CLI service occasionally disconnects
@@ -369,7 +375,24 @@ static char gEffortFile[MAX_PATH] = "";
    old conversation cannot silently continue under the new account. */
 static char gAccountGenerationFile[MAX_PATH] = "";
 static char gAccountGeneration[128] = "";
+/* The worker refreshes this non-secret snapshot from `doubao model list --json`
+   after a verified login. It is account-bound and contains only model ids and
+   display names. The shim uses it for both the actual `--model` launch and the
+   ACP model catalog Orca displays. */
+static path_char gAccountModelsFile[PATH_CAP] = {0};
+static path_char gLastModelFile[PATH_CAP] = {0};
+static char gAccountModelsJson[64 * 1024] = "";
+static char gAccountModelFingerprint[65] = "";
+static char gAccountModelIds[MODEL_ID_CAP][MODEL_ID_LEN];
+static char gAccountModelNames[MODEL_ID_CAP][256];
+static int gAccountModelCount = 0;
+static char gAccountModelUserId[64] = "";
+static char gExplicitSessionModel[MODEL_ID_LEN] = "";
+static char gAccountModelFileHash[17] = "";
+static long long gAccountModelLastCheckMs = 0;
 static int account_generation_changed(void);
+static void reload_account_models_if_changed(int force);
+static void resolve_remembered_model(void);
 
 static plat_lock_t gOutLock;   /* serialises writes to Orca's stdout */
 static plat_lock_t gLogLock;   /* serialises traffic-log writes + rotation */
@@ -408,6 +431,7 @@ static volatile LONG gToolBusy = 0;
    stale id makes the CLI exit before ACP initialize. A model file or env var
    remains an explicit override; "-" leaves selection to Doubao. */
 static char gModel[80] = "";
+static char gCurrentModel[MODEL_ID_LEN] = "";
 static volatile LONG gModelFallbackTried = 0;
 
 typedef struct {
@@ -611,7 +635,597 @@ static const char *json_string(const char *line, const char *key, char *out, siz
     return out;
 }
 
-/* none / minimal / low / medium / high / xhigh / max */
+/* Copy a balanced JSON object value without depending on a JSON library. The
+   worker produced this file with JSON.stringify; the shim only needs to relay
+   the already-validated `acpModels` object and read a few string fields. */
+static int json_object(const char *line, const char *key, char *out, size_t cap) {
+    char needle[64];
+    snprintf(needle, sizeof(needle), "\"%s\"", key);
+    const char *p = strstr(line, needle);
+    if (!p) return 0;
+    p += strlen(needle);
+    while (*p && *p != ':') p++;
+    if (*p++ != ':') return 0;
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+    if (*p != '{') return 0;
+    int depth = 0, in_string = 0, escaped = 0;
+    size_t n = 0;
+    for (; *p && n + 1 < cap; p++) {
+        char c = *p;
+        out[n++] = c;
+        if (in_string) {
+            if (escaped) escaped = 0;
+            else if (c == '\\') escaped = 1;
+            else if (c == '"') in_string = 0;
+        } else if (c == '"') in_string = 1;
+        else if (c == '{') depth++;
+        else if (c == '}' && --depth == 0) { out[n] = 0; return 1; }
+    }
+    out[0] = 0;
+    return 0;
+}
+
+static void init_account_model_files(void) {
+    path_char exe[PATH_CAP];
+#if defined(_WIN32)
+    DWORD n = GetModuleFileNameW(NULL, exe, PATH_CAP);
+    if (n == 0 || n >= PATH_CAP) return;
+    wchar_t *slash = wcsrchr(exe, L'\\');
+#else
+    if (!self_exe_path(exe, sizeof(exe))) return;
+    char *slash = strrchr(exe, '/');
+#endif
+    if (!slash) return;
+    *slash = 0;
+    join_path(gAccountModelsFile, PATH_CAP, exe, PATH_LIT("doubao-acp-account-models.json"));
+    join_path(gLastModelFile, PATH_CAP, exe, PATH_LIT("doubao-acp-last-model.txt"));
+}
+
+static void load_account_model_state(void) {
+    gAccountModelsJson[0] = 0;
+    gAccountModelFingerprint[0] = 0;
+    gAccountModelCount = 0;
+    gAccountModelUserId[0] = 0;
+    if (!gAccountModelsFile[0]) return;
+    FILE *f = path_fopen(gAccountModelsFile, PATH_LIT("rb"));
+    if (!f) return;
+    char *text = (char *)malloc(128 * 1024);
+    if (!text) { fclose(f); return; }
+    size_t n = fread(text, 1, 128 * 1024 - 1, f);
+    fclose(f);
+    text[n] = 0;
+    if (!json_object(text, "acpModels", gAccountModelsJson, sizeof(gAccountModelsJson))) {
+        free(text);
+        return;
+    }
+    json_string(text, "fingerprint", gAccountModelFingerprint, sizeof(gAccountModelFingerprint));
+    char uid[64] = "";
+    if (json_string(text, "userId", uid, sizeof(uid)) && uid[0] && strspn(uid, "0123456789") == strlen(uid)) {
+        copy_bounded(gAccountModelUserId, sizeof(gAccountModelUserId), uid);
+    }
+    const char *p = strstr(gAccountModelsJson, "\"availableModels\":[");
+    if (p) {
+        p += strlen("\"availableModels\":[");
+        while (*p && gAccountModelCount < MODEL_ID_CAP) {
+            const char *idp = strstr(p, "\"modelId\":\"");
+            if (!idp) break;
+            idp += strlen("\"modelId\":\"");
+            const char *ide = strchr(idp, '"');
+            if (!ide || (size_t)(ide - idp) >= MODEL_ID_LEN) break;
+            const char *namep = strstr(ide, "\"name\":\"");
+            const char *namee = namep ? strchr(namep + strlen("\"name\":\""), '"') : NULL;
+            int at = gAccountModelCount++;
+            size_t ilen = (size_t)(ide - idp);
+            memcpy(gAccountModelIds[at], idp, ilen); gAccountModelIds[at][ilen] = 0;
+            if (namep && namee) {
+                namep += strlen("\"name\":\"");
+                size_t len = (size_t)(namee - namep);
+                if (len >= sizeof(gAccountModelNames[at])) len = sizeof(gAccountModelNames[at]) - 1;
+                memcpy(gAccountModelNames[at], namep, len); gAccountModelNames[at][len] = 0;
+                p = namee + 1;
+            } else {
+                copy_bounded(gAccountModelNames[at], sizeof(gAccountModelNames[at]), gAccountModelIds[at]);
+                p = ide + 1;
+            }
+        }
+    }
+    free(text);
+}
+
+static int ascii_casecmp(const char *a, const char *b) {
+    for (; *a && *b; a++, b++) {
+        unsigned char ca = (unsigned char)*a, cb = (unsigned char)*b;
+        if (ca >= 'A' && ca <= 'Z') ca += 32;
+        if (cb >= 'A' && cb <= 'Z') cb += 32;
+        if (ca != cb) return (int)ca - (int)cb;
+    }
+    return (int)(unsigned char)*a - (int)(unsigned char)*b;
+}
+
+/* Lowercase ASCII letters/digits, drop ASCII punctuation/spaces, keep non-ASCII
+   (UTF-8) bytes verbatim: "k3.2 flash" -> "k32flash", "Kimi K3.2 Flash" -> "kimik32flash". */
+static void normalize_model_key(const char *in, char *out, size_t cap) {
+    size_t o = 0;
+    for (size_t i = 0; in[i] && o + 1 < cap; i++) {
+        unsigned char c = (unsigned char)in[i];
+        if (c >= 'A' && c <= 'Z') c += 32;
+        if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c >= 0x80) out[o++] = (char)c;
+    }
+    out[o] = 0;
+}
+
+static int account_model_resolve(const char *value, char *out, size_t cap) {
+    if (!value || !value[0]) return 0;
+    /* 1. Exact model ID or display name. */
+    for (int i = 0; i < gAccountModelCount; i++) {
+        if (strcmp(value, gAccountModelIds[i]) == 0 || strcmp(value, gAccountModelNames[i]) == 0) {
+            copy_bounded(out, cap, gAccountModelIds[i]);
+            return 1;
+        }
+    }
+    /* 2. Case-insensitive model ID or display name. */
+    for (int i = 0; i < gAccountModelCount; i++) {
+        if (ascii_casecmp(value, gAccountModelIds[i]) == 0 || ascii_casecmp(value, gAccountModelNames[i]) == 0) {
+            copy_bounded(out, cap, gAccountModelIds[i]);
+            return 1;
+        }
+    }
+    /* 3. Unique normalized fragment ("k3.2 flash", "kimi k3.2", etc.). Ambiguous input
+       (e.g. just "k3" matching several models) deliberately resolves to nothing. */
+    if (strlen(value) < 3 || gAccountModelCount <= 0) return 0;
+    char nk[MODEL_ID_LEN];
+    normalize_model_key(value, nk, sizeof(nk));
+    if (strlen(nk) < 2) return 0;
+    int found = -1, count = 0;
+    for (int i = 0; i < gAccountModelCount; i++) {
+        char nn[sizeof(gAccountModelNames[0])], ni[MODEL_ID_LEN];
+        normalize_model_key(gAccountModelNames[i], nn, sizeof(nn));
+        normalize_model_key(gAccountModelIds[i], ni, sizeof(ni));
+        if ((nn[0] && strstr(nn, nk)) || (ni[0] && strstr(ni, nk))) {
+            found = i;
+            count++;
+        }
+    }
+    if (count == 1 && found >= 0) {
+        copy_bounded(out, cap, gAccountModelIds[found]);
+        return 1;
+    }
+    return 0;
+}
+
+static void set_account_current_model(const char *id) {
+    if (!id || !id[0] || !gAccountModelsJson[0]) return;
+    char *value = strstr(gAccountModelsJson, "\"currentModelId\":\"");
+    if (!value) return;
+    value += strlen("\"currentModelId\":\"");
+    char *end = strchr(value, '"');
+    if (!end) return;
+    size_t oldLen = (size_t)(end - value), newLen = strlen(id), used = strlen(gAccountModelsJson);
+    if (used - oldLen + newLen >= sizeof(gAccountModelsJson)) return;
+    memmove(value + newLen, end, used - (size_t)(end - gAccountModelsJson) + 1);
+    memcpy(value, id, newLen);
+}
+
+static int safe_json_token(const char *value) {
+    if (!value || !value[0]) return 0;
+    for (const unsigned char *p = (const unsigned char *)value; *p; p++) {
+        if (*p < 0x20 || *p == '"' || *p == '\\') return 0;
+    }
+    return 1;
+}
+
+/* Replace the string value of "key" in a JSON line, in place. */
+static int replace_json_string_value(char *line, size_t cap, const char *key, const char *value) {
+    if (!line || !key || !safe_json_token(value)) return 0;
+    char needle[64];
+    snprintf(needle, sizeof(needle), "\"%s\"", key);
+    char *p = strstr(line, needle);
+    if (!p) return 0;
+    p += strlen(needle);
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+    if (*p != ':') return 0;
+    p++;
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+    if (*p != '"') return 0;
+    char *valueStart = p + 1;
+    char *end = valueStart;
+    while (*end && *end != '"') {
+        if (*end == '\\' && end[1]) end++;
+        end++;
+    }
+    if (*end != '"') return 0;
+    size_t oldLen = (size_t)(end - valueStart), newLen = strlen(value), used = strlen(line);
+    if (oldLen == newLen) {
+        memcpy(valueStart, value, newLen);
+        return 1;
+    }
+    if (used - oldLen + newLen >= cap - 1) return 0;
+    memmove(valueStart + newLen, end, used - (size_t)(end - line) + 1);
+    memcpy(valueStart, value, newLen);
+    return 1;
+}
+
+static char *balanced_end(char *open, char openCh, char closeCh) {
+    if (!open || *open != openCh) return NULL;
+    int depth = 0, inString = 0, escaped = 0;
+    for (char *p = open; *p; p++) {
+        char c = *p;
+        if (inString) {
+            if (escaped) escaped = 0;
+            else if (c == '\\') escaped = 1;
+            else if (c == '"') inString = 0;
+        } else if (c == '"') inString = 1;
+        else if (c == openCh) depth++;
+        else if (c == closeCh && --depth == 0) return p + 1;
+    }
+    return NULL;
+}
+
+/* Refresh the availableModels catalog from the current account snapshot while
+   preserving the CLI's own currentModelId (never overwriting it with a cached
+   default the CLI did not choose). */
+static void apply_account_models(char *line) {
+    reload_account_models_if_changed(0);
+    if (!gAccountModelsJson[0] || !strstr(line, "\"models\"")) return;
+    char *mkey = strstr(line, "\"models\"");
+    if (!mkey) return;
+    mkey += strlen("\"models\"");
+    while (*mkey == ' ' || *mkey == '\t' || *mkey == '\r' || *mkey == '\n') mkey++;
+    if (*mkey != ':') return;
+    mkey++;
+    while (*mkey == ' ' || *mkey == '\t' || *mkey == '\r' || *mkey == '\n') mkey++;
+    char *mend = balanced_end(mkey, '{', '}');
+    if (!mend) return;
+    char *akey = strstr(mkey, "\"availableModels\"");
+    if (!akey || akey >= mend) return;
+    akey += strlen("\"availableModels\"");
+    while (*akey == ' ' || *akey == '\t' || *akey == '\r' || *akey == '\n') akey++;
+    if (*akey != ':') return;
+    akey++;
+    while (*akey == ' ' || *akey == '\t' || *akey == '\r' || *akey == '\n') akey++;
+    if (*akey != '[') return;
+    char *aend = balanced_end(akey, '[', ']');
+    if (!aend) return;
+
+    const char *sk = strstr(gAccountModelsJson, "\"availableModels\":[");
+    if (!sk) return;
+    sk += strlen("\"availableModels\":");
+    char *sarr = (char *)sk;
+    while (*sarr == ' ') sarr++;
+    char *send = balanced_end(sarr, '[', ']');
+    if (!send) return;
+    size_t newLen = (size_t)(send - sarr), oldLen = (size_t)(aend - akey), used = strlen(line);
+    if (used - oldLen + newLen >= LINE_CAP - 1) return;
+    if (oldLen != newLen) memmove(akey + newLen, aend, used - (size_t)(aend - line) + 1);
+    memcpy(akey, sarr, newLen);
+}
+
+static void remember_model(const char *id) {
+    if (!id || !id[0] || !gLastModelFile[0]) return;
+    const char *name = id;
+    for (int i = 0; i < gAccountModelCount; i++)
+        if (strcmp(id, gAccountModelIds[i]) == 0) { name = gAccountModelNames[i]; break; }
+    path_char tmp[PATH_CAP];
+#if defined(_WIN32)
+    _snwprintf(tmp, PATH_CAP, L"%s.tmp-%lu", gLastModelFile, (unsigned long)GetCurrentProcessId());
+#else
+    snprintf(tmp, PATH_CAP, "%s.tmp-%ld", gLastModelFile, (long)getpid());
+#endif
+    FILE *f = path_fopen(tmp, PATH_LIT("wb"));
+    if (!f) return;
+    fprintf(f, "%s\t%s\n", id, name);
+    int ok = fclose(f) == 0;
+    if (ok) path_rename_replace(tmp, gLastModelFile); else path_delete(tmp);
+}
+
+static void json_escape(const char *in, char *out, size_t cap);
+
+/* Persist the user's chosen model into both the last-model marker and the
+   current account snapshot so other shims and worker refreshes stay in sync. */
+static void persist_account_selection(const char *id) {
+    if (!id || !id[0]) return;
+    copy_bounded(gExplicitSessionModel, sizeof(gExplicitSessionModel), id);
+    copy_bounded(gCurrentModel, sizeof(gCurrentModel), id);
+    set_account_current_model(id);
+    remember_model(id);
+    if (!gAccountModelsFile[0]) return;
+
+    const char *name = id;
+    for (int i = 0; i < gAccountModelCount; i++)
+        if (strcmp(id, gAccountModelIds[i]) == 0) { name = gAccountModelNames[i]; break; }
+
+    FILE *f = path_fopen(gAccountModelsFile, PATH_LIT("rb"));
+    if (!f) return;
+    char *text = (char *)malloc(128 * 1024);
+    if (!text) { fclose(f); return; }
+    size_t n = fread(text, 1, 128 * 1024 - 1, f);
+    fclose(f);
+    text[n] = 0;
+
+    char escName[512] = "";
+    json_escape(name, escName, sizeof(escName));
+    /* Replace unescaped name manually because json_escape may add quotes/backslashes. */
+    char *selKey = strstr(text, "\"selectedModelName\"");
+    if (selKey) {
+        char *colon = strchr(selKey, ':');
+        if (colon && strchr(colon, '"')) {
+            char *openQ = strchr(colon, '"');
+            char *endQ = openQ + 1;
+            while (*endQ && *endQ != '"') { if (*endQ == '\\' && endQ[1]) endQ++; endQ++; }
+            size_t oldLen = (size_t)(endQ - (openQ + 1)), newLen = strlen(escName);
+            size_t used = strlen(text);
+            if (used - oldLen + newLen < 128 * 1024 - 1) {
+                memmove(openQ + 1 + newLen, endQ, used - (size_t)(endQ - text) + 1);
+                memcpy(openQ + 1, escName, newLen);
+            }
+        }
+    }
+    if (!replace_json_string_value(text, 128 * 1024, "selectedModelId", id)) {
+        free(text);
+        return;
+    }
+    char acpCopy[sizeof(gAccountModelsJson)];
+    copy_bounded(acpCopy, sizeof(acpCopy), gAccountModelsJson);
+    char *acpKey = strstr(text, "\"acpModels\"");
+    if (acpKey) {
+        char *obj = strchr(acpKey, '{');
+        char *objEnd = balanced_end(obj, '{', '}');
+        if (obj && objEnd) {
+            size_t oldLen = (size_t)(objEnd - obj), newLen = strlen(acpCopy), used = strlen(text);
+            if (used - oldLen + newLen < 128 * 1024 - 1) {
+                memmove(obj + newLen, objEnd, used - (size_t)(objEnd - text) + 1);
+                memcpy(obj, acpCopy, newLen);
+            }
+        }
+    }
+
+    path_char tmp[PATH_CAP];
+#if defined(_WIN32)
+    _snwprintf(tmp, PATH_CAP, L"%s.tmp-%lu", gAccountModelsFile, (unsigned long)GetCurrentProcessId());
+#else
+    snprintf(tmp, PATH_CAP, "%s.tmp-%ld", gAccountModelsFile, (long)getpid());
+#endif
+    FILE *out = path_fopen(tmp, PATH_LIT("wb"));
+    if (!out) { free(text); return; }
+    size_t written = fwrite(text, 1, strlen(text), out);
+    int ok = (fclose(out) == 0 && written == strlen(text));
+    free(text);
+    if (ok) path_rename_replace(tmp, gAccountModelsFile); else path_delete(tmp);
+}
+
+/* Locate currentValue of the model entry in gConfigOptions (lock held by caller). */
+static int config_model_quotes(char **openOut, char **closeOut) {
+    char *base = gConfigOptions;
+    char *p = base;
+    int depth = 0, inString = 0, escaped = 0;
+    char *objStart = NULL;
+    for (; *p; p++) {
+        char c = *p;
+        if (inString) {
+            if (escaped) escaped = 0;
+            else if (c == '\\') escaped = 1;
+            else if (c == '"') inString = 0;
+            continue;
+        }
+        if (c == '"') { inString = 1; continue; }
+        if (c == '{') { if (depth == 0) objStart = p; depth++; continue; }
+        if (c == '}' && depth > 0) {
+            depth--;
+            if (depth == 0 && objStart) {
+                char *scan = objStart;
+                int isModel = 0;
+                while (scan < p) {
+                    char *idKey = strstr(scan, "\"id\"");
+                    if (!idKey || idKey >= p) break;
+                    char *col = idKey + 4;
+                    while (col < p && (*col == ' ' || *col == ':')) col++;
+                    if (col + 7 < p && strncmp(col, "\"model\"", 7) == 0) { isModel = 1; break; }
+                    scan = idKey + 4;
+                }
+                if (!isModel) {
+                    char *cat = strstr(objStart, "\"category\":\"model\"");
+                    if (cat && cat < p) isModel = 1;
+                }
+                if (isModel) {
+                    char *cv = strstr(objStart, "\"currentValue\"");
+                    if (!cv || cv >= p) return 0;
+                    char *col = strchr(cv, ':');
+                    if (!col || col >= p) return 0;
+                    char *openQ = strchr(col, '"');
+                    if (!openQ || openQ >= p) return 0;
+                    char *endQ = openQ + 1;
+                    while (endQ < p && *endQ != '"') { if (*endQ == '\\' && endQ[1]) endQ++; endQ++; }
+                    if (endQ >= p || *endQ != '"') return 0;
+                    *openOut = openQ;
+                    *closeOut = endQ;
+                    return 1;
+                }
+                objStart = NULL;
+            }
+        }
+    }
+    return 0;
+}
+
+static void config_model_current(char *out, size_t cap) {
+    out[0] = 0;
+    plat_lock_enter(&gStateLock);
+    char *openQ = NULL, *closeQ = NULL;
+    if (config_model_quotes(&openQ, &closeQ)) {
+        size_t len = (size_t)(closeQ - (openQ + 1));
+        if (len >= cap) len = cap - 1;
+        memcpy(out, openQ + 1, len);
+        out[len] = 0;
+    }
+    plat_lock_leave(&gStateLock);
+}
+
+static void set_config_model_value(const char *id) {
+    if (!safe_json_token(id)) return;
+    plat_lock_enter(&gStateLock);
+    char *openQ = NULL, *closeQ = NULL;
+    if (config_model_quotes(&openQ, &closeQ)) {
+        size_t oldLen = (size_t)(closeQ - (openQ + 1)), newLen = strlen(id);
+        size_t used = strlen(gConfigOptions);
+        if (used - oldLen + newLen < sizeof(gConfigOptions) - 1) {
+            memmove(openQ + 1 + newLen, closeQ, used - (size_t)(closeQ - gConfigOptions) + 1);
+            memcpy(openQ + 1, id, newLen);
+        }
+    }
+    plat_lock_leave(&gStateLock);
+}
+
+static void set_config_effort_value(const char *value) {
+    if (!value || !value[0] || !safe_json_token(value)) return;
+    plat_lock_enter(&gStateLock);
+    char *eff = strstr(gConfigOptions, "\"id\":\"effort\"");
+    if (eff) {
+        char *cv = strstr(eff, "\"currentValue\":\"");
+        char *opts = strstr(eff, "\"options\":[");
+        if (cv && (!opts || cv < opts)) {
+            char *valStart = cv + strlen("\"currentValue\":\"");
+            char *closeQ = strchr(valStart, '"');
+            if (closeQ) {
+                size_t oldLen = (size_t)(closeQ - valStart), newLen = strlen(value);
+                size_t used = strlen(gConfigOptions);
+                if (used - oldLen + newLen < sizeof(gConfigOptions) - 1) {
+                    memmove(valStart + newLen, closeQ, used - (size_t)(closeQ - gConfigOptions) + 1);
+                    memcpy(valStart, value, newLen);
+                }
+            }
+        }
+    }
+    plat_lock_leave(&gStateLock);
+}
+
+/* Model family matcher for account_model_id_known / fallback below. */
+static int account_model_id_known(const char *id) {
+    if (!id || !id[0]) return 0;
+    for (int i = 0; i < gAccountModelCount; i++)
+        if (strcmp(id, gAccountModelIds[i]) == 0) return 1;
+    return 0;
+}
+
+static void fallback_account_model(char *out, size_t cap) {
+    out[0] = 0;
+    if (gCurrentModel[0] && (gAccountModelCount == 0 || account_model_id_known(gCurrentModel))) {
+        copy_bounded(out, cap, gCurrentModel);
+        return;
+    }
+    /* Prefer the model the live CLI session is actually running on (observed from
+       configOptions), then the account's selected model from the snapshot. */
+    char live[MODEL_ID_LEN] = "";
+    config_model_current(live, sizeof(live));
+    if (live[0] && (gAccountModelCount == 0 || account_model_id_known(live))) {
+        copy_bounded(out, cap, live);
+        return;
+    }
+    char cur[MODEL_ID_LEN] = "";
+    if (json_string(gAccountModelsJson, "currentModelId", cur, sizeof(cur)) && cur[0] &&
+        (gAccountModelCount == 0 || account_model_id_known(cur))) {
+        copy_bounded(out, cap, cur);
+        return;
+    }
+    if (gAccountModelCount > 0) {
+        copy_bounded(out, cap, gAccountModelIds[0]);
+        return;
+    }
+    if (gModel[0] && strcmp(gModel, "-") != 0) copy_bounded(out, cap, gModel);
+}
+
+static unsigned long long fnv1a_hash(const char *text) {
+    unsigned long long h = 1469598103934665603ULL;
+    for (const unsigned char *p = (const unsigned char *)text; *p; p++) {
+        h ^= (unsigned long long)*p;
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+static void resolve_remembered_model(void) {
+    char lastId[MODEL_ID_LEN] = "", lastName[MODEL_ID_LEN] = "";
+    if (gLastModelFile[0]) {
+        FILE *lf = path_fopen(gLastModelFile, PATH_LIT("rb"));
+        if (lf) {
+            char line[256] = "";
+            if (fgets(line, sizeof(line), lf)) {
+                char *tab = strchr(line, '\t');
+                if (tab) {
+                    *tab = 0;
+                    char *end = tab + 1 + strcspn(tab + 1, "\r\n");
+                    *end = 0;
+                    copy_bounded(lastId, sizeof(lastId), line);
+                    copy_bounded(lastName, sizeof(lastName), tab + 1);
+                }
+            }
+            fclose(lf);
+        }
+    }
+    char resolved[MODEL_ID_LEN] = "";
+    gCurrentModel[0] = 0;
+    if (gAccountModelCount <= 0) {
+        return;
+    }
+    if (lastId[0] && (account_model_resolve(lastId, resolved, sizeof(resolved)) ||
+                      (lastName[0] && account_model_resolve(lastName, resolved, sizeof(resolved))))) {
+        copy_bounded(gCurrentModel, sizeof(gCurrentModel), resolved);
+        return;
+    }
+    if (lastId[0]) {
+        fallback_account_model(resolved, sizeof(resolved));
+        if (resolved[0]) copy_bounded(gCurrentModel, sizeof(gCurrentModel), resolved);
+    }
+}
+
+static void reload_account_models_if_changed(int force) {
+    if (!gAccountModelsFile[0]) return;
+    long long now = plat_now_ms();
+    if (!force && gAccountModelLastCheckMs > 0 && now - gAccountModelLastCheckMs < 400) return;
+    gAccountModelLastCheckMs = now;
+
+    char hash[17] = "0";
+    FILE *f = path_fopen(gAccountModelsFile, PATH_LIT("rb"));
+    if (f) {
+        char *raw = (char *)malloc(128 * 1024);
+        if (raw) {
+            size_t n = fread(raw, 1, 128 * 1024 - 1, f);
+            raw[n] = 0;
+            snprintf(hash, sizeof(hash), "%llx", fnv1a_hash(raw));
+            free(raw);
+        }
+        fclose(f);
+    }
+    if (!force && strcmp(hash, gAccountModelFileHash) == 0) return;
+    copy_bounded(gAccountModelFileHash, sizeof(gAccountModelFileHash), hash);
+
+    char prevUser[64];
+    copy_bounded(prevUser, sizeof(prevUser), gAccountModelUserId);
+    load_account_model_state();
+    if (gAccountModelCount <= 0 || !gAccountModelsJson[0]) {
+        gCurrentModel[0] = 0;
+        if (prevUser[0]) note("account model snapshot removed; model pin released");
+        return;
+    }
+    if (strcmp(prevUser, gAccountModelUserId) != 0) {
+        gExplicitSessionModel[0] = 0;
+        gCurrentModel[0] = 0;
+        note("account model snapshot userId changed; remapping model for new account");
+        resolve_remembered_model();
+        return;
+    }
+    if (gExplicitSessionModel[0]) {
+        char resolved[MODEL_ID_LEN] = "";
+        if (account_model_resolve(gExplicitSessionModel, resolved, sizeof(resolved))) {
+            copy_bounded(gCurrentModel, sizeof(gCurrentModel), resolved);
+        } else {
+            gExplicitSessionModel[0] = 0;
+            gCurrentModel[0] = 0;
+        }
+    } else if (gCurrentModel[0] && !account_model_id_known(gCurrentModel)) {
+        gCurrentModel[0] = 0;
+        resolve_remembered_model();
+    }
+}
 static int effort_rank(const char *value) {
     if (!value) return -1;
     if (strcmp(value, "none") == 0) return 0;
@@ -668,6 +1282,7 @@ static void read_effort_file(char *out, size_t cap) {
    reuses that level instead of a stale panel value. */
 static void write_effort_file(const char *value) {
     if (gEffortFile[0] == 0 || !value || !value[0]) return;
+    copy_bounded(gShimWrittenEffort, sizeof(gShimWrittenEffort), value);
     FILE *f = fopen(gEffortFile, "wb");
     if (!f) return;
     fputs(value, f);
@@ -712,22 +1327,68 @@ static int pick_effort(const char *desired, char *out, size_t cap) {
 
 static void enqueue_line(const char *payload);
 
-/* 在 prompt 之前把思考强度设成面板选择的值；Auto 模型不支持的档位会退到最高可用档。 */
-static void apply_effort(void) {
-    char desired[32], target[32], current[32] = "";
-    read_effort_file(desired, sizeof(desired));
-    if (desired[0] == 0 || strcmp(desired, "auto") == 0) return;
-    if (!pick_effort(desired, target, sizeof(target))) return;
-    const char *eff = strstr(gConfigOptions, "\"id\":\"effort\"");
-    if (eff && json_string(eff, "currentValue", current, sizeof(current)) && strcmp(current, target) == 0) return;
-    if (gSessionId[0] == 0) return;
+/* Before a prompt, make sure the session uses the model the user last chose for
+   this account (official `session/new` otherwise resets to account default). */
+static void apply_model(void) {
+    reload_account_models_if_changed(0);
+    if (!gCurrentModel[0] || strcmp(gCurrentModel, "-") == 0 || !gSessionId[0] || !safe_json_token(gCurrentModel)) return;
+    char cur[128] = "";
+    config_model_current(cur, sizeof(cur));
+    if (cur[0] && strcmp(cur, gCurrentModel) == 0) return;
 
     gSynthetic++;
     char forward[512];
     snprintf(forward, sizeof(forward),
-             "{\"jsonrpc\":\"2.0\",\"id\":99%05d,\"method\":\"session/set_config_option\","
+             "{\"jsonrpc\":\"2.0\",\"id\":\"shim-m-%d\",\"method\":\"session/set_config_option\","
+             "\"params\":{\"configId\":\"model\",\"sessionId\":\"%s\",\"value\":\"%s\"}}",
+             gSynthetic, gSessionId, gCurrentModel);
+    InterlockedExchange(&gSyntheticConfigReply, 0);
+    enqueue_line(forward);
+    for (int i = 0; i < 150; i++) {
+        if (InterlockedCompareExchange(&gSyntheticConfigReply, 1, 1) == 1) break;
+        plat_sleep_ms(10);
+    }
+    char msg[160];
+    snprintf(msg, sizeof(msg), "session model -> %s", gCurrentModel);
+    note(msg);
+}
+
+/* Sync this session's explicit target effort before each prompt. Only an effort.txt
+   edit made AFTER this shim process started is treated as a live panel override.
+   The value already on disk at process start belongs to older sessions and must not
+   override a new session's own effort (e.g. Orca --effort matching the CLI session
+   default, where Orca intentionally sends no session/set_config_option for effort). */
+static void apply_effort(void) {
+    if (gSessionId[0] == 0) return;
+    char desired[32] = "", target[32] = "", current[32] = "", fileEffort[32] = "";
+    read_effort_file(fileEffort, sizeof(fileEffort));
+    if (fileEffort[0] && strcmp(fileEffort, gShimWrittenEffort) != 0) {
+        copy_bounded(desired, sizeof(desired), fileEffort);
+        copy_bounded(gShimWrittenEffort, sizeof(gShimWrittenEffort), fileEffort);
+    } else if (gSessionEffort[0]) {
+        copy_bounded(desired, sizeof(desired), gSessionEffort);
+    } else {
+        /* No explicit target for this session: keep what session/new or Orca set. */
+        return;
+    }
+    if (desired[0] == 0) return;
+    for (size_t i = 0; desired[i]; i++) {
+        if (desired[i] >= 'A' && desired[i] <= 'Z') desired[i] = (char)(desired[i] + 32);
+    }
+    if (strcmp(desired, "auto") == 0 || effort_rank(desired) < 0) return;
+    if (!pick_effort(desired, target, sizeof(target))) return;
+    if (gConfigOptions[0] == '[') {
+        char *eff = strstr(gConfigOptions, "\"id\":\"effort\"");
+        if (eff && json_string(eff, "currentValue", current, sizeof(current)) && strcmp(current, target) == 0) return;
+    }
+
+    gSynthetic++;
+    char forward[512];
+    snprintf(forward, sizeof(forward),
+             "{\"jsonrpc\":\"2.0\",\"id\":\"shim-e-%d\",\"method\":\"session/set_config_option\","
              "\"params\":{\"configId\":\"effort\",\"sessionId\":\"%s\",\"value\":\"%s\"}}",
              gSynthetic, gSessionId, target);
+    copy_bounded(gLastSynthEffort, sizeof(gLastSynthEffort), target);
     InterlockedExchange(&gSyntheticConfigReply, 0);
     enqueue_line(forward);
     /* 等豆包把档位真正切过去再放 prompt，否则会被判 session busy */
@@ -791,32 +1452,28 @@ static void capture_models(const char *line) {
     if (n) gModelCount = n;
 }
 
-static int model_known(const char *id) {
-    for (int i = 0; i < gModelCount; i++)
-        if (strcmp(gModelIds[i], id) == 0) return 1;
-    return 0;
-}
-
-static void model_req_add(const char *id, int kind) {
+static void model_req_add(const char *id, int kind, const char *model) {
     if (!id || !id[0]) return;
     plat_lock_enter(&gStateLock);
     for (int i = 0; i < MODEL_REQ_CAP; i++) {
         if (!gModelReq[i].id[0]) {
             snprintf(gModelReq[i].id, sizeof(gModelReq[i].id), "%s", id);
             gModelReq[i].kind = kind;
+            copy_bounded(gModelReq[i].model, sizeof(gModelReq[i].model), model);
             break;
         }
     }
     plat_lock_leave(&gStateLock);
 }
 
-static int model_req_take(const char *id) {
+static int model_req_take(const char *id, char *model, size_t modelCap) {
     int kind = 0;
     if (!id || !id[0]) return 0;
     plat_lock_enter(&gStateLock);
     for (int i = 0; i < MODEL_REQ_CAP; i++) {
         if (gModelReq[i].id[0] && strcmp(gModelReq[i].id, id) == 0) {
             kind = gModelReq[i].kind;
+            copy_bounded(model, modelCap, gModelReq[i].model);
             gModelReq[i].id[0] = 0;
             break;
         }
@@ -874,6 +1531,173 @@ static void send_notice(const char *text) {
              "\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"%s\"}}}}",
              gSessionId, esc);
     out_line(line);
+}
+
+/* Upsert (replace by "id" or append) one configOption object in a JSON array buffer. */
+static void upsert_config_entry(char *cfg, size_t cap, const char *id, const char *entry) {
+    char needle[80];
+    snprintf(needle, sizeof(needle), "\"id\":\"%s\"", id);
+    char *open = strchr(cfg, '[');
+    if (!open) return;
+    char *p = open + 1, *objStart = NULL;
+    int depth = 0, inStr = 0, esc = 0;
+    for (; *p; p++) {
+        char c = *p;
+        if (inStr) {
+            if (esc) esc = 0;
+            else if (c == '\\') esc = 1;
+            else if (c == '"') inStr = 0;
+            continue;
+        }
+        if (c == '"') { inStr = 1; continue; }
+        if (c == '{') { if (depth == 0) objStart = p; depth++; continue; }
+        if (c == '}' && depth > 0) {
+            depth--;
+            if (depth == 0 && objStart) {
+                char *scan = objStart, *found = NULL;
+                while (scan < p) {
+                    char *m = strstr(scan, needle);
+                    if (!m || m >= p) break;
+                    found = m;
+                    break;
+                }
+                if (found) {
+                    size_t objLen = (size_t)(p - objStart) + 1, newLen = strlen(entry);
+                    size_t used = strlen(cfg), off = (size_t)(objStart - cfg);
+                    if (used - objLen + newLen < cap) {
+                        memmove(cfg + off + newLen, cfg + off + objLen, used - (off + objLen) + 1);
+                        memcpy(cfg + off, entry, newLen);
+                    }
+                    return;
+                }
+                objStart = NULL;
+            }
+        }
+    }
+    char *closeB = strrchr(cfg, ']');
+    if (!closeB) return;
+    char *tail = closeB;
+    while (tail > open + 1 && (tail[-1] == ' ' || tail[-1] == '\t')) tail--;
+    const char *sep = (tail > open + 1 && tail[-1] != '[') ? "," : "";
+    size_t used = strlen(cfg), sepLen = strlen(sep), entryLen = strlen(entry);
+    size_t off = (size_t)(tail - cfg);
+    if (used + sepLen + entryLen < cap) {
+        memmove(cfg + off + sepLen + entryLen, cfg + off, used - off + 1);
+        if (sepLen) memcpy(cfg + off, sep, sepLen);
+        memcpy(cfg + off + sepLen, entry, entryLen);
+    }
+}
+
+static int mode_value_in(const char *value, const char *const *list, size_t n) {
+    for (size_t i = 0; i < n; i++) if (strcmp(value, list[i]) == 0) return 1;
+    return 0;
+}
+
+static void append_select_opt(char *opts, size_t cap, const char *value) {
+    size_t used = strlen(opts);
+    if (used > 0) {
+        if (used + 1 < cap) { opts[used] = ','; opts[used + 1] = 0; used++; }
+        else return;
+    }
+    snprintf(opts + used, cap - used, "{\"value\":\"%s\",\"name\":\"%s\",\"description\":\"\"}", value, value);
+}
+
+static void format_mode_entries(char *modeBuf, size_t modeCap, char *permBuf, size_t permCap) {
+    static const char *const baseModes[] = { "default", "plan", "auto", "yolo", "bypass_permissions" };
+    static const char *const basePerms[] = { "off", "auto", "on" };
+    char escMode[64] = "", escPerm[64] = "", opts[640] = "", popts[320] = "";
+    json_escape(gModeReply[0] ? gModeReply : "auto", escMode, sizeof(escMode));
+    json_escape(gPermMode[0] ? gPermMode : "auto", escPerm, sizeof(escPerm));
+    for (size_t i = 0; i < sizeof(baseModes) / sizeof(baseModes[0]); i++) append_select_opt(opts, sizeof(opts), baseModes[i]);
+    if (!mode_value_in(gModeReply, baseModes, sizeof(baseModes) / sizeof(baseModes[0])))
+        append_select_opt(opts, sizeof(opts), escMode);
+    for (size_t i = 0; i < sizeof(basePerms) / sizeof(basePerms[0]); i++) append_select_opt(popts, sizeof(popts), basePerms[i]);
+    if (!mode_value_in(gPermMode, basePerms, sizeof(basePerms) / sizeof(basePerms[0])))
+        append_select_opt(popts, sizeof(popts), escPerm);
+    snprintf(modeBuf, modeCap,
+             "{\"type\":\"select\",\"id\":\"mode\",\"name\":\"Mode\",\"description\":\"Permission mode\","
+             "\"category\":\"mode\",\"currentValue\":\"%s\",\"options\":[%s]}", escMode, opts);
+    snprintf(permBuf, permCap,
+             "{\"type\":\"select\",\"id\":\"allow_all\",\"name\":\"Permissions\",\"description\":\"Permission mode\","
+             "\"category\":\"permissions\",\"currentValue\":\"%s\",\"options\":[%s]}", escPerm, popts);
+}
+
+static void ensure_cached_mode_entries(void) {
+    char modeEntry[1024], permEntry[1024];
+    format_mode_entries(modeEntry, sizeof(modeEntry), permEntry, sizeof(permEntry));
+    plat_lock_enter(&gStateLock);
+    upsert_config_entry(gConfigOptions, sizeof(gConfigOptions), "mode", modeEntry);
+    upsert_config_entry(gConfigOptions, sizeof(gConfigOptions), "allow_all", permEntry);
+    plat_lock_leave(&gStateLock);
+}
+
+static void config_snapshot_with_modes(char *out, size_t cap) {
+    ensure_cached_mode_entries();
+    plat_lock_enter(&gStateLock);
+    snprintf(out, cap, "%s", (gConfigOptions[0] == '[') ? gConfigOptions : "[]");
+    plat_lock_leave(&gStateLock);
+}
+
+static void replace_config_options_in_line(char *line, const char *newCfg) {
+    char *key = strstr(line, "\"configOptions\"");
+    if (!key) return;
+    char *col = strchr(key + strlen("\"configOptions\""), ':');
+    if (!col) return;
+    char *openB = strchr(col, '[');
+    if (!openB) return;
+    char *p = openB, *closeB = NULL;
+    int depth = 0, inStr = 0, esc = 0;
+    for (; *p; p++) {
+        char c = *p;
+        if (inStr) {
+            if (esc) esc = 0;
+            else if (c == '\\') esc = 1;
+            else if (c == '"') inStr = 0;
+            continue;
+        }
+        if (c == '"') { inStr = 1; continue; }
+        if (c == '[') depth++;
+        else if (c == ']') { depth--; if (depth == 0) { closeB = p; break; } }
+    }
+    if (!closeB) return;
+    size_t used = strlen(line), newLen = strlen(newCfg);
+    size_t off = (size_t)(openB - line), oldSpan = (size_t)(closeB - openB) + 1;
+    if (used - oldSpan + newLen < LINE_CAP - 1) {
+        memmove(line + off + newLen, line + off + oldSpan, used - (off + oldSpan) + 1);
+        memcpy(line + off, newCfg, newLen);
+    }
+}
+
+/* Native set_config_option replies must carry configOptions for Orca's callback;
+   when the CLI answers {} instead, fill it from our cached configOptions. Returns 1
+   if it already forwarded `line` to Orca. */
+static int forward_filled_config_reply(char *line) {
+    if (strstr(line, "\"configOptions\"")) return 0;
+    char *key = strstr(line, "\"result\"");
+    if (!key) return 0;
+    char *col = strchr(key + strlen("\"result\""), ':');
+    if (!col) return 0;
+    char *openB = strchr(col, '{');
+    if (!openB) return 0;
+    char *closeB = openB + 1;
+    while (*closeB == ' ' || *closeB == '\t') closeB++;
+    if (*closeB != '}') return 0; /* only fill an empty result object */
+    char cfg[sizeof(gConfigOptions)];
+    config_snapshot_with_modes(cfg, sizeof(cfg));
+    if (strcmp(cfg, "[]") == 0) return 0;
+    size_t insLen = strlen(cfg) + 32;
+    char *ins = (char *)malloc(insLen);
+    if (!ins) return 0;
+    snprintf(ins, insLen, "{\"configOptions\":%s}", cfg);
+    size_t used = strlen(line), n = strlen(ins);
+    size_t off = (size_t)(openB - line), oldSpan = (size_t)(closeB - openB) + 1;
+    if (used - oldSpan + n >= LINE_CAP - 1) { free(ins); return 0; }
+    memmove(line + off + n, line + off + oldSpan, used - (off + oldSpan) + 1);
+    memcpy(line + off, ins, n);
+    free(ins);
+    out_line(line);
+    plat_lock_enter(&gLogLock); if (gLogOut) { fprintf(gLogOut, "[shim->orca] %s\n", line); fflush(gLogOut); }; plat_lock_leave(&gLogLock);
+    return 1;
 }
 
 /* ---------- pending requests ---------- */
@@ -997,6 +1821,7 @@ static int current_child_rejected_model(void) {
 static void disable_rejected_model(void) {
     char model[sizeof(gModel)];
     snprintf(model, sizeof(model), "%s", gModel);
+    if (model[0] && strcmp(gCurrentModel, model) == 0) gCurrentModel[0] = 0;
     gModel[0] = 0;
     InterlockedExchange(&gModelFallbackTried, 1);
     char msg[220];
@@ -1089,42 +1914,35 @@ static void enqueue_line(const char *payload) {
 
 /* returns 1 when the incoming line was fully handled here */
 static int handle_orca_line(char *line) {
-    if (gModelCount > 0 && strstr(line, "session/set_config_option") &&
-        strstr(line, "\"configId\":\"model\"")) {
-        char id[64] = "", value[128] = "";
+    char method[64] = "", configId[32] = "";
+    json_string(line, "method", method, sizeof(method));
+    json_string(line, "configId", configId, sizeof(configId));
+    int isModelOption = strcmp(method, "session/set_config_option") == 0 && strcmp(configId, "model") == 0;
+    int isSetModel = strcmp(method, "session/set_model") == 0;
+    if (isModelOption || isSetModel) {
+        int kind = isModelOption ? 1 : 2;
+        const char *field = isModelOption ? "value" : "modelId";
+        char id[64] = "", raw[MODEL_ID_LEN] = "", resolved[MODEL_ID_LEN] = "", target[MODEL_ID_LEN] = "";
         request_id(line, id, sizeof(id));
-        json_string(line, "value", value, sizeof(value));
-        if (value[0] && !model_known(value)) {
-            char reply[9000], log[220];
-            snprintf(reply, sizeof(reply),
-                     "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"configOptions\":%s}}",
-                     id[0] ? id : "1", gConfigOptions);
-            out_line(reply);
-            plat_lock_enter(&gLogLock); if (gLogOut) { fprintf(gLogOut, "[shim->orca] %s\n", reply); fflush(gLogOut); }; plat_lock_leave(&gLogLock);
-            if (id[0]) pending_done(id);
-            snprintf(log, sizeof(log), "model '%.80s' is not a Doubao model, kept the current one", value);
-            note(log);
-            return 1;
+        json_string(line, field, raw, sizeof(raw));
+        if (raw[0] && account_model_resolve(raw, resolved, sizeof(resolved))) {
+            copy_bounded(target, sizeof(target), resolved);
+        } else if (raw[0] && gAccountModelCount > 0) {
+            /* Stale/foreign model id from before an account switch: map it to a
+               valid model on the current account rather than returning -32602. */
+            fallback_account_model(target, sizeof(target));
+            if (target[0]) {
+                char msg[240];
+                snprintf(msg, sizeof(msg), "remapped unavailable model '%.80s' to current account model '%.80s'", raw, target);
+                note(msg);
+            }
+        } else {
+            copy_bounded(target, sizeof(target), raw);
         }
-        model_req_add(id, 1);
-        return 0;
-    }
-    if (gModelCount > 0 && strstr(line, "\"method\":\"session/set_model\"")) {
-        char id[64] = "", mid[128] = "";
-        request_id(line, id, sizeof(id));
-        json_string(line, "modelId", mid, sizeof(mid));
-        if (mid[0] && !model_known(mid)) {
-            char reply[128], log[220];
-            snprintf(reply, sizeof(reply), "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{}}",
-                     id[0] ? id : "1");
-            out_line(reply);
-            plat_lock_enter(&gLogLock); if (gLogOut) { fprintf(gLogOut, "[shim->orca] %s\n", reply); fflush(gLogOut); }; plat_lock_leave(&gLogLock);
-            if (id[0]) pending_done(id);
-            snprintf(log, sizeof(log), "model '%.80s' is not a Doubao model, kept the current one", mid);
-            note(log);
-            return 1;
+        if (target[0] && strcmp(target, raw) != 0) {
+            replace_json_string_value(line, LINE_CAP, field, target);
         }
-        model_req_add(id, 2);
+        model_req_add(id, kind, target);
         return 0;
     }
     if (strstr(line, "\"method\":\"session/delete\"")) {
@@ -1135,7 +1953,7 @@ static int handle_orca_line(char *line) {
         request_id(line, id, sizeof(id));
         json_string(line, "sessionId", sid, sizeof(sid));
         if (sid[0] && strcmp(sid, gSessionId) == 0) gSessionId[0] = 0;
-        if (id[0]) model_req_add(id, 3);
+        if (id[0]) model_req_add(id, 3, NULL);
         note("session/delete forwarded to CLI");
         return 0;
     }
@@ -1144,7 +1962,11 @@ static int handle_orca_line(char *line) {
         json_string(line, "configId", config, sizeof(config));
         json_string(line, "value", value, sizeof(value));
         if (strcmp(config, "effort") == 0 && effort_rank(value) >= 0) {
+            char reqId[64] = "";
+            request_id(line, reqId, sizeof(reqId));
+            copy_bounded(gSessionEffort, sizeof(gSessionEffort), value);
             write_effort_file(value);
+            if (reqId[0]) model_req_add(reqId, 4, value); /* kind 4 = native effort: backfill configOptions if needed */
             char msg[64];
             snprintf(msg, sizeof(msg), "native effort -> %s", value);
             note(msg);
@@ -1152,41 +1974,44 @@ static int handle_orca_line(char *line) {
         }
     }
 
-    if (strstr(line, "session/set_config_option") && strstr(line, "\"configId\":\"mode\"")) {
+    char modeCfgId[32] = "";
+    if (strstr(line, "session/set_config_option")) json_string(line, "configId", modeCfgId, sizeof(modeCfgId));
+    if (strstr(line, "session/set_config_option") &&
+        (strcmp(modeCfgId, "mode") == 0 || strcmp(modeCfgId, "allow_all") == 0)) {
+        int isPerm = strcmp(modeCfgId, "allow_all") == 0;
         char sid[128] = "", id[64] = "", value[64] = "";
         json_string(line, "sessionId", sid, sizeof(sid));
-        /* Orca numbers its requests ("id":3); json_string only reads quoted
-           strings, so this reply used to leave the request pending and the
-           watchdog kept timing it after the turn ended. */
         request_id(line, id, sizeof(id));
         json_string(line, "value", value, sizeof(value));
 
-        const char *mode = "default";
-        if (strcmp(value, "full-access") == 0) {
-            mode = "bypass_permissions";
-            snprintf(gMode, sizeof(gMode), "auto");
-        } else if (strcmp(value, "plan") == 0) {
+        /* Echo the exact requested ACP value in configOptions.currentValue (Orca
+           verifies currentValue === requestedValue); keep gMode as the internal
+           permission category (auto-allow permission prompts only in auto). */
+        char shortVal[32] = "";
+        copy_bounded(shortVal, sizeof(shortVal), value);
+        const char *echoVal = (shortVal[0] && safe_json_token(shortVal)) ? shortVal : (isPerm ? "auto" : "default");
+        if (isPerm) copy_bounded(gPermMode, sizeof(gPermMode), echoVal);
+        else copy_bounded(gModeReply, sizeof(gModeReply), echoVal);
+
+        const char *mode = "bypass_permissions";
+        if (strcmp(value, "plan") == 0) {
             mode = "plan";
             snprintf(gMode, sizeof(gMode), "plan");
-        } else if (strcmp(value, "default") == 0 || strcmp(value, "ask") == 0) {
+        } else if (strcmp(value, "default") == 0 || strcmp(value, "ask") == 0 || strcmp(value, "off") == 0) {
             mode = "default";
             snprintf(gMode, sizeof(gMode), "default");
         } else {
-            /* Orca's Kimi adapter maps full-access to the ACP value "auto". Doubao
-               has no "auto": it must run as bypass_permissions, otherwise the CLI
-               asks session/request_permission for every single command. */
             mode = "bypass_permissions";
             snprintf(gMode, sizeof(gMode), "auto");
         }
-        /* Orca normally launches Kimi chats in full-access and its Kimi adapter
-           maps that to the ACP mode "auto"; keep that value consistent. */
 
+        if (sid[0]) snprintf(gSessionId, sizeof(gSessionId), "%s", sid);
         gSynthetic++;
         char forward[512];
         snprintf(forward, sizeof(forward),
-                 "{\"jsonrpc\":\"2.0\",\"id\":99%05d,\"method\":\"session/set_mode\","
+                 "{\"jsonrpc\":\"2.0\",\"id\":\"shim-mode-%d\",\"method\":\"session/set_mode\","
                  "\"params\":{\"sessionId\":\"%s\",\"modeId\":\"%s\"}}",
-                 gSynthetic, sid, mode);
+                 gSynthetic, sid[0] ? sid : gSessionId, mode);
         InterlockedExchange(&gSyntheticConfigReply, 0);
         enqueue_line(forward);
         /* Answer Orca only after Doubao really switched the mode; replying first
@@ -1197,37 +2022,21 @@ static int handle_orca_line(char *line) {
         }
 
         char replyConfig[9000];
-        char modeEntry[512];
-        snprintf(modeEntry, sizeof(modeEntry),
-                 "{\"type\":\"select\",\"id\":\"mode\",\"name\":\"Mode\",\"description\":\"Permission mode\","
-                 "\"category\":\"mode\",\"currentValue\":\"%s\","
-                 "\"options\":[{\"value\":\"%s\",\"name\":\"%s\",\"description\":\"\"}]}",
-                 gMode, gMode, gMode);
-        if (!(gConfigOptions[0] == '[') || strcmp(gConfigOptions, "[]") == 0) {
-            snprintf(replyConfig, sizeof(replyConfig), "[%s]", modeEntry);
-        } else {
-            char body[8192];
-            size_t len = strlen(gConfigOptions);
-            snprintf(body, sizeof(body), "%s", gConfigOptions);
-            if (len > 0 && body[len - 1] == ']') body[len - 1] = 0;
-            snprintf(replyConfig, sizeof(replyConfig), "%s,%s]", body, modeEntry);
-        }
-
+        config_snapshot_with_modes(replyConfig, sizeof(replyConfig));
         const char *replyId = id[0] ? id : "3";
         size_t replyCap = strlen(replyId) + strlen(replyConfig) + 64;
         char *reply = (char *)malloc(replyCap);
         if (!reply) {
             send_error(replyId, "shim could not allocate a configuration response");
+            if (id[0]) pending_done(id);
             return 1;
         }
         snprintf(reply, replyCap,
                  "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"configOptions\":%s}}",
                  replyId, replyConfig);
         out_line(reply);
-        plat_lock_enter(&gLogLock); if (gLogIn) fprintf(gLogIn, "[shim] %s\n", forward);; plat_lock_leave(&gLogLock);
         plat_lock_enter(&gLogLock); if (gLogOut) { fprintf(gLogOut, "[shim->orca] %s\n", reply); fflush(gLogOut); }; plat_lock_leave(&gLogLock);
         free(reply);
-        /* Answered by the shim, not the CLI: drop the watchdog entry. */
         if (id[0]) pending_done(id);
         return 1;
     }
@@ -1249,6 +2058,7 @@ static int handle_orca_line(char *line) {
             char *copy = (char *)malloc(strlen(line) + 1);
             if (copy) { strcpy(copy, line); free(gLastPromptLine); gLastPromptLine = copy; }
         }
+        apply_model();
         apply_effort();
     }
     return 0;
@@ -1765,55 +2575,15 @@ static void ensure_auto_available(char *line) {
     memcpy(w, entry, strlen(entry));
 }
 
-/* Return the matching closing bracket for a JSON array/object starting at p. */
-static char *json_match(char *p) {
-    int depth = 0, in_str = 0, esc = 0;
-    for (char *q = p; *q; q++) {
-        if (in_str) {
-            if (esc) esc = 0;
-            else if (*q == '\\') esc = 1;
-            else if (*q == '"') in_str = 0;
-            continue;
-        }
-        if (*q == '"') { in_str = 1; continue; }
-        if (*q == '[' || *q == '{') depth++;
-        else if (*q == ']' || *q == '}') {
-            depth--;
-            if (depth == 0) return q;
-        }
-    }
-    return NULL;
-}
-
 /* Insert a "mode" config option when Doubao does not advertise one. Orca's
    Kimi adapter reads this option to decide whether the child's permission
    mode matches the launch mode; without it the child is evicted as
    outgrown before the first prompt. */
 static void ensure_mode_entry(char *line) {
-    const char *key = "\"configOptions\":[";
-    char *p = strstr(line, key);
-    if (!p) return;
-    if (strstr(p, "\"id\":\"mode\"")) return;
-    char *end = json_match(p + strlen(key) - 1);
-    if (!end) return;
-    char entry[420];
-    snprintf(entry, sizeof(entry),
-             "{\"type\":\"select\",\"id\":\"mode\",\"name\":\"Mode\","
-             "\"description\":\"Permission mode\",\"category\":\"mode\","
-             "\"currentValue\":\"%s\",\"options\":["
-             "{\"value\":\"default\",\"name\":\"Default\",\"description\":\"\"},"
-             "{\"value\":\"plan\",\"name\":\"Plan\",\"description\":\"\"},"
-             "{\"value\":\"auto\",\"name\":\"Auto\",\"description\":\"\"},"
-             "{\"value\":\"bypass_permissions\",\"name\":\"Bypass permissions\",\"description\":\"\"}"
-             "]}", gMode);
-    char *q = end - 1;
-    while (q > p && (*q == ' ' || *q == '\t')) q--;
-    int need_comma = *q != '[';
-    size_t add = strlen(entry) + (need_comma ? 1 : 0);
-    memmove(end + add, end, strlen(end) + 1);
-    char *w = end;
-    if (need_comma) *w++ = ',';
-    memcpy(w, entry, strlen(entry));
+    if (!strstr(line, "\"configOptions\"")) return;
+    char cfg[sizeof(gConfigOptions)];
+    config_snapshot_with_modes(cfg, sizeof(cfg));
+    replace_config_options_in_line(line, cfg);
 }
 
 /* Orca compares the child's advertised permission mode against the mode it
@@ -1888,7 +2658,8 @@ static void handle_child_line(char *line) {
     char id[64];
     if (request_id(line, id, sizeof(id))) pending_done(id);
     /* Consume the tracked request kind once per reply (1/2 = model, 3 = delete). */
-    int reqKind = id[0] ? model_req_take(id) : 0;
+    char requestedModel[MODEL_ID_LEN] = "";
+    int reqKind = id[0] ? model_req_take(id, requestedModel, sizeof(requestedModel)) : 0;
 
     /* ---- transparent prompt recovery (see globals) ---- */
     if (gRecStage == 1 && strcmp(id, REC_LOAD_ID) == 0) {
@@ -1949,20 +2720,53 @@ static void handle_child_line(char *line) {
     }
     /* The CLI advertised the id but still refuses it for this account: keep the
        current model instead of failing the whole turn. */
-    if (strstr(line, "\"error\"") && strstr(line, "Unknown model") && id[0] &&
+    if (strstr(line, "\"error\"") &&
+        (strstr(line, "Unknown model") || strstr(line, "unknown model") ||
+         strstr(line, "Invalid model") || strstr(line, "invalid model") ||
+         strstr(line, "不支持此模型")) && id[0] &&
         (reqKind == 1 || reqKind == 2)) {
         int kind = reqKind;
         if (kind) {
             char reply[9000];
-            if (kind == 1)
+            if (kind == 1) {
+                char cfgSnap[sizeof(gConfigOptions)];
+                plat_lock_enter(&gStateLock);
+                snprintf(cfgSnap, sizeof(cfgSnap), "%s", gConfigOptions[0] == '[' ? gConfigOptions : "[]");
+                plat_lock_leave(&gStateLock);
                 snprintf(reply, sizeof(reply),
                          "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"configOptions\":%s}}",
-                         id, gConfigOptions);
-            else
+                         id, cfgSnap);
+            } else {
                 snprintf(reply, sizeof(reply), "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{}}", id);
+            }
             out_line(reply);
             plat_lock_enter(&gLogLock); if (gLogOut) { fprintf(gLogOut, "[shim->orca] %s\n", reply); fflush(gLogOut); }; plat_lock_leave(&gLogLock);
-            note("CLI rejected the model (Unknown model), kept the current one");
+            note("CLI rejected the model (Unknown/Invalid model), kept the current one");
+            return;
+        }
+    }
+    if (!strstr(line, "\"error\"")) {
+        if ((reqKind == 1 || reqKind == 2) && requestedModel[0]) {
+            persist_account_selection(requestedModel);
+            if (strstr(line, "\"configOptions\"")) capture_config_options(line);
+            set_config_model_value(requestedModel);
+            if (reqKind == 2 && gSessionId[0]) {
+                char cfgSnap[sizeof(gConfigOptions)];
+                config_snapshot_with_modes(cfgSnap, sizeof(cfgSnap));
+                char update[9000];
+                snprintf(update, sizeof(update),
+                         "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"%s\","
+                         "\"update\":{\"sessionUpdate\":\"config_option_update\",\"configOptions\":%s}}}",
+                         gSessionId, cfgSnap);
+                out_line(update);
+            }
+        } else if (reqKind == 4 && requestedModel[0]) {
+            if (strstr(line, "\"configOptions\"")) capture_config_options(line);
+            set_config_effort_value(requestedModel);
+        }
+        if ((reqKind == 1 || reqKind == 2 || reqKind == 4) &&
+            (reqKind == 2 || requestedModel[0]) &&
+            forward_filled_config_reply(line)) {
             return;
         }
     }
@@ -2010,24 +2814,53 @@ static void handle_child_line(char *line) {
         InterlockedExchange(&gChildReady, 1);
         return;
     }
-    if (strstr(line, "\"id\":99")) {
+    if (strncmp(id, "shim-m-", 7) == 0) {
         InterlockedExchange(&gSyntheticConfigReply, 1);
-        { char msg[256]; snprintf(msg, sizeof(msg), "doubao reply: %.200s", line); note(msg); }
-        /* Mode changes have no configOptions and must not publish a
-           stale update: doing so would erase the mode entry the
-           synthetic reply just returned. Effort changes do. */
-        if (strstr(line, "\"configOptions\":[")) {
+        if (!strstr(line, "\"error\"")) {
             capture_config_options(line);
+            if (gCurrentModel[0]) set_config_model_value(gCurrentModel);
+            char cfgSnap[sizeof(gConfigOptions)];
+            config_snapshot_with_modes(cfgSnap, sizeof(cfgSnap));
+            if (gSessionId[0]) {
+                char update[9000];
+                snprintf(update, sizeof(update),
+                         "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"%s\","
+                         "\"update\":{\"sessionUpdate\":\"config_option_update\",\"configOptions\":%s}}}",
+                         gSessionId, cfgSnap);
+                out_line(update);
+            }
+        } else {
+            note("WATCHDOG session model sync rejected by CLI; releasing model pin");
+            gCurrentModel[0] = 0;
+            gExplicitSessionModel[0] = 0;
+        }
+        return;
+    }
+    if (strncmp(id, "shim-e-", 7) == 0) {
+        InterlockedExchange(&gSyntheticConfigReply, 1);
+        { char msg[256]; snprintf(msg, sizeof(msg), "effort reply: %.200s", line); note(msg); }
+        if (!strstr(line, "\"error\"")) {
+            capture_config_options(line);
+            if (gLastSynthEffort[0]) set_config_effort_value(gLastSynthEffort);
+            char cfgSnap[sizeof(gConfigOptions)];
+            config_snapshot_with_modes(cfgSnap, sizeof(cfgSnap));
             if (gSessionId[0] != 0) {
                 char update[9000];
                 snprintf(update, sizeof(update),
                          "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"%s\","
                          "\"update\":{\"sessionUpdate\":\"config_option_update\",\"configOptions\":%s}}}",
-                         gSessionId, gConfigOptions);
+                         gSessionId, cfgSnap);
                 out_line(update);
                 plat_lock_enter(&gLogLock); if (gLogOut) { fprintf(gLogOut, "[shim->orca] %s\n", update); fflush(gLogOut); }; plat_lock_leave(&gLogLock);
             }
         }
+        return;
+    }
+    if (strncmp(id, "shim-mode-", 10) == 0) {
+        InterlockedExchange(&gSyntheticConfigReply, 1);
+        { char msg[256]; snprintf(msg, sizeof(msg), "mode reply: %.200s", line); note(msg); }
+        /* Mode changes have no configOptions and must not publish a stale update:
+           the direct set_config_option reply to Orca already carries mode entries. */
         return;
     }
     if (strstr(line, "\"method\":\"session/request_permission\"")) {
@@ -2054,6 +2887,9 @@ static void handle_child_line(char *line) {
             }
         }
     }
+    apply_account_models(line);
+    /* Never latch the CLI's session default into gCurrentModel: an empty target
+       means "no explicit model requested", not "pin whatever the CLI defaulted to". */
     if (strstr(line, "\"configOptions\":[")) {
         capture_config_options(line);
     }
@@ -2287,6 +3123,8 @@ static THREAD_RET watchdog(THREAD_ARG arg) {
 
 static void load_watchdog_config(void) {
     char dir[MAX_PATH] = "";
+    char configuredModel[sizeof(gModel)] = "";
+    load_account_model_state();
 #if defined(_WIN32)
     char exe[MAX_PATH];
     DWORD n = GetModuleFileNameA(NULL, exe, sizeof(exe));
@@ -2325,7 +3163,7 @@ static void load_watchdog_config(void) {
             if (fgets(line, sizeof(line), m)) {
                 size_t i = strlen(line);
                 while (i > 0 && (line[i - 1] == '\n' || line[i - 1] == '\r' || line[i - 1] == ' ')) line[--i] = 0;
-                if (i > 0 && i < sizeof(gModel)) snprintf(gModel, sizeof(gModel), "%s", line);
+                if (i > 0 && i < sizeof(configuredModel)) snprintf(configuredModel, sizeof(configuredModel), "%s", line);
             }
             fclose(m);
         }
@@ -2340,7 +3178,26 @@ static void load_watchdog_config(void) {
     if ((env = getenv("DOUBAO_ACP_WARN_MS")) != NULL) { unsigned long v = strtoul(env, NULL, 10); if (v >= 5000) gWarnMs = (DWORD)v; }
     if ((env = getenv("DOUBAO_ACP_ABORT_MS")) != NULL) { unsigned long v = strtoul(env, NULL, 10); if (v == 0 || v >= 10000) gAbortMs = (DWORD)v; }
     if ((env = getenv("DOUBAO_ACP_REQUEST_MS")) != NULL) { unsigned long v = strtoul(env, NULL, 10); if (v >= 5000) gReqMs = (DWORD)v; }
-    if ((env = getenv("DOUBAO_ACP_MODEL")) != NULL && env[0] && strlen(env) < sizeof(gModel)) snprintf(gModel, sizeof(gModel), "%s", env);
+    if ((env = getenv("DOUBAO_ACP_MODEL")) != NULL && env[0] && strlen(env) < sizeof(configuredModel))
+        snprintf(configuredModel, sizeof(configuredModel), "%s", env);
+    resolve_remembered_model();
+    if (configuredModel[0]) {
+        char resolved[sizeof(gModel)] = "";
+        if (strcmp(configuredModel, "-") == 0) {
+            snprintf(gModel, sizeof(gModel), "-");
+            gCurrentModel[0] = 0;
+        } else if (gAccountModelCount == 0 || account_model_resolve(configuredModel, resolved, sizeof(resolved))) {
+            snprintf(gModel, sizeof(gModel), "%s", resolved[0] ? resolved : configuredModel);
+            if (gModel[0] && strcmp(gModel, "-") != 0) copy_bounded(gCurrentModel, sizeof(gCurrentModel), gModel);
+        } else {
+            char msg[240];
+            snprintf(msg, sizeof(msg),
+                     "WATCHDOG configured model '%.96s' is unavailable for this account; using remembered model or CLI default",
+                     configuredModel);
+            note(msg);
+        }
+    }
+    if (gCurrentModel[0]) set_account_current_model(gCurrentModel);
     if (gAbortMs && gAbortMs < gWarnMs) gAbortMs = gWarnMs * 2;
 }
 
@@ -2402,6 +3259,10 @@ int main(int argc, char **argv) {
 #endif
     init_log_dir();
     init_effort_file();
+    /* Treat effort.txt left on disk before this process started as baseline (older
+       sessions' value), not as a fresh panel edit for sessions started later. */
+    read_effort_file(gShimWrittenEffort, sizeof(gShimWrittenEffort));
+    init_account_model_files();
 #if defined(_WIN32)
     note(GetCommandLineA());
 #else
@@ -2430,8 +3291,47 @@ int main(int argc, char **argv) {
         gLogOut = path_fopen(gOutPath, PATH_LIT("ab"));
     }
 
+    /* Accept explicit --model and --effort launch flags when a caller invokes the
+       shim with model arguments (e.g. direct CLI or a slot that forwards them). */
+    for (int i = 1; i < argc; i++) {
+        const char *a = argv[i];
+        const char *modelVal = NULL;
+        if (strcmp(a, "--model") == 0 && i + 1 < argc) modelVal = argv[++i];
+        else if (strncmp(a, "--model=", 8) == 0 && a[8]) modelVal = a + 8;
+        if (modelVal) {
+#if defined(_WIN32)
+            _putenv_s("DOUBAO_ACP_MODEL", modelVal);
+#else
+            setenv("DOUBAO_ACP_MODEL", modelVal, 1);
+#endif
+            continue;
+        }
+        const char *effVal = NULL;
+        if ((strcmp(a, "--effort") == 0 || strcmp(a, "--reasoning-effort") == 0) && i + 1 < argc) effVal = argv[++i];
+        else if (strncmp(a, "--effort=", 9) == 0 && a[9]) effVal = a + 9;
+        else if (strncmp(a, "--reasoning-effort=", 19) == 0 && a[19]) effVal = a + 19;
+        if (effVal && effVal[0]) {
+            char effLow[32];
+            size_t k = 0;
+            for (; effVal[k] && k < sizeof(effLow) - 1; k++) {
+                char c = effVal[k];
+                effLow[k] = (c >= 'A' && c <= 'Z') ? (char)(c + 32) : c;
+            }
+            effLow[k] = 0;
+            if (effort_rank(effLow) >= 0) {
+                copy_bounded(gSessionEffort, sizeof(gSessionEffort), effLow);
+                write_effort_file(effLow);
+            }
+        }
+    }
+
+    load_watchdog_config();
+
     if (has_flag(argc, argv, "--version") || has_flag(argc, argv, "-v")) {
-        printf("kimi, version 2.5.1\n");
+        if (gAccountModelFingerprint[0])
+            printf("kimi, version 2.5.1+doubao.%.12s\n", gAccountModelFingerprint);
+        else
+            printf("kimi, version 2.5.1\n");
         return 0;
     }
     if (has_flag(argc, argv, "--help") || has_flag(argc, argv, "-h")) {
@@ -2439,7 +3339,6 @@ int main(int argc, char **argv) {
         return 0;
     }
 
-    load_watchdog_config();
     {
         char msg[128];
         snprintf(msg, sizeof(msg), "WATCHDOG armed warn=%lums abort=%lums request=%lums",

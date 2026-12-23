@@ -1,6 +1,6 @@
 // Doubao ACP Bridge panel: status, one-click install/repair, rollback, logs.
 // No build step: Orca strips types and compiles JSX when the panel loads.
-import { atom, Badge, Box, Button, Card, Collapsible, Heading, Image, plugin, read, Row, set, shell, Spinner, Stack, Table, Text, type PanelContext } from 'orca'
+import { atom, Badge, Box, Button, Card, Collapsible, Heading, Image, Input, plugin, read, Row, set, shell, Spinner, Stack, Table, Text, type PanelContext } from 'orca'
 import type { DoubaoLoginState, DoubaoStatus, DoubaoUsage } from './protocol'
 
 const status = atom<DoubaoStatus | null>(null)
@@ -13,37 +13,52 @@ const modelRange = atom<'today' | '30d'>('30d')
 const detailOpen = atom<boolean>(false)
 const login = atom<DoubaoLoginState | null>(null)
 const confirmingSwitch = atom<boolean>(false)
+const cookieOpen = atom<boolean>(false)
+const cookieDraft = atom<string>('')
+
+let usageRequestSequence = 0
 
 function tone(ok: boolean): 'success' | 'danger' {
   return ok ? 'success' : 'danger'
 }
 
-async function refresh(force = true): Promise<void> {
-  set(busy, 'refresh')
+async function refresh(force = true, quiet = false): Promise<void> {
+  if (!quiet) set(busy, 'refresh')
   try {
     set(status, await plugin.request('doubao.status', { force }))
-    set(message, '')
+    if (!quiet) set(message, '')
   } catch (error) {
     set(message, error instanceof Error ? error.message : String(error))
   } finally {
-    set(busy, null)
+    if (!quiet) set(busy, null)
   }
 }
 
 async function refreshUsage(force = true, signal?: AbortSignal): Promise<void> {
+  const sequence = ++usageRequestSequence
   try {
-    set(usage, await plugin.request('doubao.usage', { force }, signal ? { signal } : undefined))
+    const next = await plugin.request('doubao.usage', { force }, signal ? { signal } : undefined)
+    if (sequence === usageRequestSequence) set(usage, next)
   } catch (error) {
-    if (signal?.aborted) return
+    if (signal?.aborted || sequence !== usageRequestSequence) return
     set(message, error instanceof Error ? error.message : String(error))
   }
+}
+
+function withdrawUsage(): void {
+  usageRequestSequence++
+  set(usage, null)
 }
 
 async function loginAction(name: 'doubao.login.start' | 'doubao.login.cancel' | 'doubao.login.refresh'): Promise<void> {
   set(busy, name)
   try {
-    set(login, await plugin.request(name))
-    set(status, await plugin.request('doubao.status', { force: true }))
+    const next = await plugin.request(name)
+    set(login, next)
+    if (next.state === 'signed-in') {
+      void refresh(false, true)
+      void refreshUsage(true)
+    }
   } catch (error) {
     set(message, error instanceof Error ? error.message : String(error))
   } finally {
@@ -54,18 +69,37 @@ async function loginAction(name: 'doubao.login.start' | 'doubao.login.cancel' | 
 async function switchAccount(): Promise<void> {
   if (!read(confirmingSwitch)) {
     set(confirmingSwitch, true)
-    set(message, '再点一次确认换号：官方 logout 会中断当前豆包 CLI 任务并退出当前账号；随后必须重新扫码。旧聊天不会迁移，请在成功后新建聊天。')
+    set(message, '再点一次确认换号：官方 logout 会中断当前豆包 CLI 任务并退出当前账号；随后自动生成新登录二维码。旧聊天不会迁移，请在成功后新建聊天。')
     return
   }
   set(confirmingSwitch, false)
   set(busy, 'switch')
+  withdrawUsage()
+  set(login, { state: 'starting', message: '正在退出旧账号并准备登录二维码…', qrAsset: null, startedAt: Date.now() })
+  set(message, '正在换号：后台会自动等待豆包登录服务恢复并生成二维码，无需重复点击；二维码出现后请在约 60 秒内用豆包 App 扫码。')
   try {
-    set(usage, null)
-    set(login, await plugin.request('doubao.account.switch', { confirmed: true }, { timeoutMs: 120_000 }))
-    set(status, await plugin.request('doubao.status', { force: true }))
-    set(usage, await plugin.request('doubao.usage', { force: true }))
+    set(login, await plugin.request('doubao.account.switch', { confirmed: true }, { timeoutMs: 30_000 }))
   } catch (error) {
-    set(message, `换号未完成：${error instanceof Error ? error.message : String(error)}。请点“登录 CLI”恢复登录。`)
+    set(message, `换号请求未完成：${error instanceof Error ? error.message : String(error)}。可在下方查看登录状态或点“登录 CLI”。`)
+  } finally {
+    set(busy, null)
+  }
+}
+
+async function submitCookie(): Promise<void> {
+  const value = read(cookieDraft).trim()
+  if (!value) {
+    set(message, '请先粘贴网页 Cookie 再保存。')
+    return
+  }
+  set(busy, 'cookie')
+  try {
+    const next = await plugin.request('doubao.usage.cookie.set', { cookie: value })
+    set(usage, next)
+    set(cookieDraft, '')
+    set(message, next.ok ? '网页额度授权已核对并绑定到当前 CLI 账号，额度已刷新。' : 'Cookie 未通过核对，未保存；请查看额度卡片提示。')
+  } catch (error) {
+    set(message, `更新 Cookie 失败：${error instanceof Error ? error.message : String(error)}`)
   } finally {
     set(busy, null)
   }
@@ -345,7 +379,10 @@ function ModelPie({ models, label }: { models: DoubaoUsage['spend']['byModel']; 
 
 export function setup(ctx: PanelContext): void {
   ctx.subscriptions.push(plugin.on('doubao.changed', (payload) => set(status, payload)))
-  ctx.subscriptions.push(plugin.on('doubao.usageChanged', (payload) => set(usage, payload)))
+  ctx.subscriptions.push(plugin.on('doubao.usageChanged', (payload) => {
+    usageRequestSequence++
+    set(usage, payload)
+  }))
   ctx.subscriptions.push(plugin.on('doubao.loginChanged', (payload) => set(login, payload)))
   void refresh(false)
   void refreshUsage(false)
@@ -358,6 +395,23 @@ export function setup(ctx: PanelContext): void {
     void refreshUsage(false, ctx.signal)
   }, 60_000)
   ctx.subscriptions.push({ dispose: () => clearInterval(usageTimer) })
+  // `doubao.login.state` is an in-memory read on the worker (no CLI process is
+  // spawned). Polling it every 2 s guarantees the QR still appears if a panel
+  // reload missed a `doubao.loginChanged` push.
+  const loginTimer = setInterval(() => {
+    if (ctx.signal.aborted || !read(ctx.visible)) return
+    void plugin.request('doubao.login.state')
+      .then((value) => {
+        const prev = read(login)
+        set(login, value)
+        if (prev && prev.state !== 'signed-in' && value.state === 'signed-in') {
+          void refresh(false, true)
+          void refreshUsage(true)
+        }
+      })
+      .catch(() => undefined)
+  }, 2000)
+  ctx.subscriptions.push({ dispose: () => clearInterval(loginTimer) })
 }
 
 export default function Panel() {
@@ -371,6 +425,9 @@ export default function Panel() {
   const detail = read(detailOpen)
   const loginInfo = read(login)
   const switchConfirm = read(confirmingSwitch)
+  const cookieEditorOpen = read(cookieOpen)
+  const cookieText = read(cookieDraft)
+  const loginElapsed = loginInfo?.startedAt ? Math.max(0, Math.round((Date.now() - loginInfo.startedAt) / 1000)) : null
   const ready = s !== null && s.bridge.active && s.auth.state === 'ok'
 
   return (
@@ -479,6 +536,34 @@ export default function Panel() {
                 </Button>
               </Stack>
             )}
+            <Collapsible
+              title="更新额度授权 Cookie"
+              description="换号后提示额度授权属于旧账号时使用"
+              open={cookieEditorOpen}
+              onChange={(open) => set(cookieOpen, open)}
+            >
+              <Stack gap="xs">
+                <Text muted size="xs">
+                  请在浏览器登录与上方“当前用户 ID”一致的豆包账号（www.doubao.com），从开发者工具请求头复制 Cookie 粘贴到下方。插件只向豆包官方账号接口核对 user_id 是否一致，仅写入插件自有授权文件，不读取或改动 CLI 凭据。
+                </Text>
+                <Input
+                  label="网页 Cookie"
+                  type="password"
+                  value={cookieText}
+                  placeholder="sessionid=...（粘贴完整 Cookie）"
+                  onChange={(value) => set(cookieDraft, value)}
+                  maxLength={32768}
+                />
+                <Row gap="xs" wrap>
+                  <Button variant="ghost" onPress={() => void submitCookie()} disabled={b !== null}>
+                    {b === 'cookie' ? '核对中…' : '保存并核对'}
+                  </Button>
+                  <Button variant="ghost" onPress={() => void openOfficialUsage()} disabled={b !== null}>
+                    打开豆包网页登录
+                  </Button>
+                </Row>
+              </Stack>
+            </Collapsible>
           </Card>
 
           <Card title="豆包 CLI">
@@ -513,10 +598,15 @@ export default function Panel() {
               </Row>
               <Text muted size="xs">{s.auth.detail}</Text>
               {s.auth.userId ? <Text muted size="xs">当前用户 ID：{s.auth.userId}</Text> : null}
-              {loginInfo?.qrAsset ? (
+              {loginInfo?.state === 'starting' ? (
+                <Stack gap="xs">
+                  <Spinner label={loginInfo.message} />
+                  {loginElapsed !== null ? <Text muted size="xs">已用时 {loginElapsed}s（后台服务重启恢复时最长自动重试约 3 分钟，可随时取消）</Text> : null}
+                </Stack>
+              ) : loginInfo?.qrAsset ? (
                 <Stack gap="xs">
                   <Image src={loginInfo.qrAsset} alt="豆包 CLI 登录二维码" size="md" fit="contain" rounded />
-                  <Text muted size="xs">{loginInfo.message}</Text>
+                  <Text muted size="xs">{loginInfo.message}{loginElapsed !== null ? `（已等待 ${loginElapsed}s）` : ''}</Text>
                 </Stack>
               ) : loginInfo ? <Text muted size="xs">{loginInfo.message}</Text> : null}
               <Row gap="xs" wrap>
@@ -532,7 +622,7 @@ export default function Panel() {
                     取消登录
                   </Button>
                 ) : null}
-                {loginInfo?.state === 'expired' || loginInfo?.state === 'failed' ? (
+                {loginInfo && loginInfo.state !== 'idle' && loginInfo.state !== 'starting' ? (
                   <Button variant="ghost" icon="refresh" onPress={() => void loginAction('doubao.login.refresh')} disabled={b !== null}>
                     刷新二维码
                   </Button>
@@ -585,6 +675,14 @@ export default function Panel() {
               </Row>
               <Text muted size="xs">{s.bridge.note}</Text>
               {s.bridge.override ? <Text muted size="xs">当前值: {s.bridge.override}</Text> : null}
+              <Row justify="between">
+                <Text size="sm">桥接目标模型</Text>
+                <Text size="sm">{s.bridge.targetModelName || '跟随会话当前模型'}</Text>
+              </Row>
+              {s.bridge.targetModelId ? <Text muted size="xs">模型 ID: {s.bridge.targetModelId}</Text> : null}
+              <Text muted size="xs">
+                换号后插件按当前账号目录自动映射模型（优先匹配你上次选择的同名模型，否则用当前账号模型），新会话无需手动改模型 ID。Orca 的 kimi 启动器本身不支持 --model 参数，换模型请在对话的“模型”菜单中选择或切换账号后由插件自动同步。
+              </Text>
               <Text muted size="xs">思考强度在输入框的“模型”按钮里选择，插件会把档位同步给豆包。</Text>
             </Stack>
           </Card>
