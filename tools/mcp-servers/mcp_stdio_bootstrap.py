@@ -10,7 +10,15 @@ of the SDK's decorators.
 from __future__ import annotations
 
 import json
+import os
 import sys
+
+# The doubao MCP helper spawns children with ONLY the mcpServers "env" entries
+# (the base environment is replaced, not merged). A Windows process without
+# SYSTEMROOT cannot initialize Winsock: every socket() call raises
+# WinError 10106, which breaks `import asyncio` (pulls in _overlapped) and all
+# HTTP. Restore the minimum Windows vars unless the definition already set them.
+os.environ.setdefault("SYSTEMROOT", r"C:\Windows")
 
 SUPPORTED_PROTOCOL_VERSIONS = ("2024-11-05", "2025-03-26", "2025-06-18")
 LATEST_PROTOCOL_VERSION = SUPPORTED_PROTOCOL_VERSIONS[-1]
@@ -56,7 +64,12 @@ def _handle(msg: dict, handlers, name: str, version: str) -> None:
     elif method == "ping":
         _send({"jsonrpc": "2.0", "id": mid, "result": {}})
     elif method == "tools/list":
-        _send({"jsonrpc": "2.0", "id": mid, "result": {"tools": handlers.tools()}})
+        try:
+            tools = handlers.tools()
+        except Exception as exc:  # backend down: stay READY with no tools
+            print(f"{name}: tools/list failed: {exc}", file=sys.stderr)
+            tools = []
+        _send({"jsonrpc": "2.0", "id": mid, "result": {"tools": tools}})
     elif method == "tools/call":
         params = msg.get("params") or {}
         import asyncio

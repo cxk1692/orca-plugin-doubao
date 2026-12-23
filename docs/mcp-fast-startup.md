@@ -77,3 +77,56 @@ printf '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion
 
 - 引导层不做进度通知 / completion / sampling / roots —— 这两个服务器用不到。
 - 若未来工具输出要返回 image/resource 等富内容，dict 直写线格式即可，无需 SDK。
+
+## 追加：creatorhub 拉不起来 + 沙箱子进程空环境（WinError 10106）
+
+zeqi / ai-memory 修好后，Orca 豆包会话仍偶发
+`Kimi couldn't start`，CLI 日志显示第三个 connector
+（creatorhub，`python -m app.agent.mcp_server`）
+`STDIO MCP initialize failed` / `HELPER_UNAVAILABLE`。
+
+埋点实测的根因链：
+
+1. **helper 用 mcpServers 定义里的 `env` 整体替换父环境**，沙箱子进程的
+   `os.environ` 只剩定义里那几条 —— `SYSTEMROOT` 不存在。
+2. Winsock 目录（注册表 NameSpace_Catalog5）里的提供程序路径含
+   `%SystemRoot%` 变量；无法展开 → `WSAStartup` 失败 →
+   **任何 `socket()` 创建都报 WinError 10106**。
+3. Python 的 `asyncio/__init__.py` 顶层 `import _overlapped` 会触发
+   WSAStartup —— 所以在沙箱里 `import asyncio` 直接抛 OSError；
+   stdio 子进程若在 initialize 前执行它（顶层导入或 tools/list 惰性导入）
+   即崩/返回空工具。zeqi、ai-memory 之所以 initialize 能过，只是因为
+   bootstrap 把 `asyncio` 推迟到了 tools/call 分支 —— 工具**调用**其实
+   同样会挂（隐患）。
+4. 命名管道不经 Winsock，实测可穿透沙箱边界；但只要修好 1，TCP/HTTP
+   回环连接在沙箱内也正常（已验证 stub 后端 GET /api/agent/tools 成功）。
+
+修复（一行）：`mcp_stdio_bootstrap.py` 模块顶部
+
+```python
+os.environ.setdefault("SYSTEMROOT", r"C:\Windows")
+```
+
+三份副本已同步：`E:\Workbenches\mcp-servers\`（zeqi/ai-memory 生效目录）、
+`E:\Workbenches\creatorhub\app\agent\`、本仓库 `tools\mcp-servers\`。
+
+creatorhub 侧配套改动（`app\agent\mcp_server.py`）：
+
+- 去掉顶层 `import asyncio`（改到 `_Handlers.tools()` 内，此时 bootstrap
+  已入环境）；`httpx` 本就是惰性导入。
+- 走 raw stdio bootstrap（与 zeqi/ai-memory 同模式），bot-tools.json 的
+  `-m app.agent.mcp_server` 定义不变。
+- tools/list 的后端请求超时降到 5s（tools/call 保持 65s），后端未启动时
+  连接拒绝即时返回，bootstrap 守卫回空工具表，connector 仍 READY，
+  不再拖死 session/new。
+
+实测（三服务器全量 e2e，stub 后端）：`session/new OK 1.2~1.3s`，
+CLI 日志 `tool catalog built ready_connector_count=3`，creatorhub
+`state=READY tool_count=2`。
+
+排障用探针结论（勿在生产脚本里复现）：
+
+- `socket.socket()` 沙箱内报 10106 ⇔ 环境缺 SYSTEMROOT；
+- 未监听端口的 connect 表现为超时（非拒绝）属正常现象；
+- `\\.\pipe\` 双向通信在沙箱内外均验证可用（备用传输路线，最终未需要）。
+
