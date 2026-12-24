@@ -130,3 +130,30 @@ CLI 日志 `tool catalog built ready_connector_count=3`，creatorhub
 - 未监听端口的 connect 表现为超时（非拒绝）属正常现象；
 - `\\.\pipe\` 双向通信在沙箱内外均验证可用（备用传输路线，最终未需要）。
 
+## 追加二：多开并发仍偶发 creatorhub HELPER_UNAVAILABLE
+
+SYSTEMROOT 修复后单会话全绿，但同时打开多个豆包/kimi 会话时又偶发失败。
+CLI 日志形态变了：`stage=MCP_INITIALIZE durationMs=657`（超时被掐），
+不再是进程崩溃 —— 即 **helper 的每 connector ~800ms 预算在并发 spawn
+下不够用**：每个会话 3 个 python 进程同时创建，Orca trace 里
+spawn→ready 从 984ms 一路劣化到 27976ms，最慢的 connector 撞线。
+
+`stdioInitializeTimeoutMs` 是 CLI 硬编码传给 helper 的，无配置开关。
+
+修复：**三合一**。zeqi（`zeqi_*`）、ai-memory（`memory_*`）、creatorhub
+（白名单工具名）的工具名天然互不重叠，合并为单进程
+`mcp_trio_server.py`（`tools/mcp-servers/`，部署在
+`E:\Workbenches\mcp-servers\`），每会话 spawn 数 3→1。工具名、调用
+语义与三份单服务器完全一致；creatorhub 后端未启动时 trio 照常以
+zeqi+memory 工具集 READY。
+
+- `bot-tools.json` 三条 python 条目合并为一条 `creatorhub`（指向 trio
+  脚本，env 合并 ZEQI_URL / ZEQI_DATA_DIR / AI_MEMORY_VAULT_PATH /
+  CREATORHUB_URL），原文件备份 `bot-tools.json.bak-trio`。
+- `mcp.json` 参考配置同步为 trio 形态。
+- 实测：4 个 shim 会话并发 `session/new` 全 OK（1.2~1.6s），
+  CLI 日志每会话 `ready_connector_count=1`。
+- 裸进程直测：initialize 80ms，tools/list 26 项（18 zeqi + 6 memory
+  + 2 stub creatorhub），memory/creatorhub tools/call 均通。
+
+
