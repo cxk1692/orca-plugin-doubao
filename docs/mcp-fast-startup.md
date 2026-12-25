@@ -157,3 +157,31 @@ zeqi+memory 工具集 READY。
   + 2 stub creatorhub），memory/creatorhub tools/call 均通。
 
 
+## 追加三：shim 自身 0xC0000374 堆损坏崩溃（RECOVER 竞态）
+
+Orca 侧表现为 kimi 会话以退出码 3221226356 终止；
+`%LOCALAPPDATA%\CrashDumps\doubao-acp-shim.exe.*.dmp` 均为
+STATUS_HEAP_CORRUPTION（0xC0000374，ntdll 堆校验 fail-fast）。
+shim.log 显示两次崩溃前最后事件都是
+`RECOVER prompt sessionNotFound; reloading session`。
+
+根因（shim/shim.c，四个线程共享 relay/downstream/writer/watchdog）：
+
+1. **gLastPromptLine 跨线程 double-free（主因）**：prompt 捕获在
+   relay 线程 `free(gLastPromptLine)` 换新，而 downstream 线程的
+   RECOVER 路径无锁把同一指针抢走转成 gRecPrompt。两线程可各 free
+   一次，或 relay free 时 downstream 正在用——堆元数据随即损坏，
+   在之后任意 malloc/free 处 fail-fast。pending/queue/gChild 都有
+   gStateLock，唯独这组 stash 字段裸奔。
+2. recover_set_id 把 gRecPrompt（malloc(strlen+1)）里的短数字 id
+   就地替换为 7 字符 REC_RETRY_ID，最长溢出 6 字节，恰好砸相邻
+   chunk 头。
+3./4. ensure_auto_available、rewrite_mode 就地扩行无 LINE_CAP 检查
+   （防御性收口）。
+
+修复：stash 交换与 RECOVER 抢取都改为 gStateLock 临界区；
+recover_set_id 在 newId 变长时直接放弃；两个扩行函数加越界即返回。
+
+验证：CI（.github/workflows/ci.yml，gcc -Wall -Wextra -Werror）
+构建产物替换 `%LOCALAPPDATA%\doubao-acp\bin\doubao-acp-shim.exe`；
+压力场景 = 多会话并发 + 子进程重启触发 RECOVER 重放。

@@ -2054,9 +2054,18 @@ static int handle_orca_line(char *line) {
         char pid[64] = "";
         request_id(line, pid, sizeof(pid));
         if (pid[0]) {
-            snprintf(gLastPromptId, sizeof(gLastPromptId), "%s", pid);
             char *copy = (char *)malloc(strlen(line) + 1);
-            if (copy) { strcpy(copy, line); free(gLastPromptLine); gLastPromptLine = copy; }
+            if (copy) {
+                strcpy(copy, line);
+                /* gLastPromptLine/gLastPromptId are also stolen by the
+                   downstream thread (RECOVER); the swap must be atomic or the
+                   two threads can free the same buffer. */
+                plat_lock_enter(&gStateLock);
+                free(gLastPromptLine);
+                gLastPromptLine = copy;
+                snprintf(gLastPromptId, sizeof(gLastPromptId), "%s", pid);
+                plat_lock_leave(&gStateLock);
+            }
         }
         apply_model();
         apply_effort();
@@ -2569,6 +2578,7 @@ static void ensure_auto_available(char *line) {
     int need_comma = *q != '[';
     const char *entry = "{\"id\":\"auto\",\"name\":\"Auto\"}";
     size_t add = strlen(entry) + (need_comma ? 1 : 0);
+    if (strlen(line) + add >= LINE_CAP - 1) return; /* in-place growth must stay in bounds */
     memmove(end + add, end, strlen(end) + 1);
     char *w = end;
     if (need_comma) *w++ = ',';
@@ -2600,7 +2610,8 @@ static void rewrite_mode(char *line) {
         size_t oldlen = (size_t)(end - val);
         size_t newlen = strlen(gMode);
         if (newlen != oldlen) {
-            memmove(val + newlen, val + oldlen, strlen(end) + 1);
+            if ((size_t)(end - line) + newlen >= LINE_CAP - 1) break; /* in-place growth must stay in bounds */
+            memmove(val + newlen, end, strlen(end) + 1);
         }
         memcpy(val, gMode, newlen);
         p = val + newlen;
@@ -2643,6 +2654,9 @@ static void recover_set_id(char *line, const char *newId) {
     char *e = v;
     if (*e == '"') { e++; while (*e && *e != '"') { if (*e == '\\' && e[1]) e++; e++; } if (*e) e++; }
     else { while (*e && *e != ',' && *e != '}' && *e != ' ' && *e != '\t') e++; }
+    /* gRecPrompt is malloc(strlen(line)+1): an id that grows must not run
+       past the buffer end (heap metadata corruption -> 0xC0000374). */
+    if (strlen(newId) > (size_t)(e - v)) return;
     size_t tail = strlen(e);
     memmove(v + strlen(newId), e, tail + 1);
     memcpy(v, newId, strlen(newId));
@@ -2687,16 +2701,23 @@ static void handle_child_line(char *line) {
         recover_reset();
         /* fall through: forward the (re-id'd) reply normally */
     }
-    if (gRecStage == 0 && strstr(line, "\"error\"") && strstr(line, "-32002") &&
-        id[0] && gLastPromptLine && strcmp(id, gLastPromptId) == 0) {
+    if (gRecStage == 0 && strstr(line, "\"error\"") && strstr(line, "-32002") && id[0]) {
         char sid[128] = "";
         json_string(line, "sessionId", sid, sizeof(sid));
         if (!sid[0]) snprintf(sid, sizeof(sid), "%s", gSessionId);
-        if (sid[0] && gCwd[0]) {
+        /* Steal the stash atomically: the relay thread frees it on the next
+           prompt, so check-and-take must happen under the same lock. */
+        int stolen = 0;
+        plat_lock_enter(&gStateLock);
+        if (gLastPromptLine && strcmp(id, gLastPromptId) == 0 && sid[0] && gCwd[0]) {
             gRecStage = 1;
             snprintf(gRecOrcaId, sizeof(gRecOrcaId), "%s", id);
             snprintf(gRecSid, sizeof(gRecSid), "%s", sid);
             gRecPrompt = gLastPromptLine; gLastPromptLine = NULL; gLastPromptId[0] = 0;
+            stolen = 1;
+        }
+        plat_lock_leave(&gStateLock);
+        if (stolen) {
             /* gCwd came from json_string, i.e. it is still JSON-escaped (\\ for
                each backslash); insert it raw so the CLI parses the real path. */
             char load[2048];
