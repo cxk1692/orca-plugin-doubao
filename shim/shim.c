@@ -2669,7 +2669,11 @@ static void recover_reset(void) {
 
 static void handle_child_line(char *line) {
     tick_store(&gLastChildTick, plat_now_ms());
-    char id[64];
+    /* Must be cleared per line: notification lines (session/update) carry no
+       id, and a stale id left in this stack buffer matches the shim-m- /
+       shim-e- / shim-mode- branches below, swallowing every streamed chunk
+       after a synthetic reply -- Orca then sees the turn end with no text. */
+    char id[64] = "";
     if (request_id(line, id, sizeof(id))) pending_done(id);
     /* Consume the tracked request kind once per reply (1/2 = model, 3 = delete). */
     char requestedModel[MODEL_ID_LEN] = "";
