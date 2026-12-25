@@ -185,3 +185,26 @@ recover_set_id 在 newId 变长时直接放弃；两个扩行函数加越界即�
 验证：CI（.github/workflows/ci.yml，gcc -Wall -Wextra -Werror）
 构建产物替换 `%LOCALAPPDATA%\doubao-acp\bin\doubao-acp-shim.exe`；
 压力场景 = 多会话并发 + 子进程重启触发 RECOVER 重放。
+
+## 追加四：会话“没有任何返回”——下游 id 缓冲区跨行残留吞掉流式通知
+
+Orca 侧表现：kimi 回合正常结束（“工作了 21 分 27 秒”），但回复正文为
+空；shim.log 里同会话出现成百上千条 `mode reply: {"method":
+"session/update"...}`（v0.4.3 起即存在）。
+
+根因（shim/shim.c handle_child_line）：`char id[64];` 未逐行初始化。
+session/update 通知没有 `"id":`，request_id 失败后不触碰缓冲区，id 保留
+上一处理行的残留值。Orca 每次提问前都会 set_mode，shim 代答合成请求
+`id="shim-mode-N"`；该回复之后、下一条带 id 回复之前的所有通知全部命中
+`strncmp(id,"shim-mode-")` 分支被 return 吞掉——正文、工具进度一概不
+转发；真正的 prompt 回复（自带新 id）照常转发，于是回合“成功结束但零
+输出”。同类的 `shim-m-` / `shim-e-` / RECOVER `strcmp(id,REC_LOAD_ID)`
+分支同样暴露于残留值。
+
+修复：`char id[64] = "";` 每行清空；其余 id 缓冲区均在 request_id 成功
+分支内使用，无需改。生产路径（合成 mode 回复先于流式通知）为日志实锤；
+本地最小重现因残留值取决于栈布局（UB）不一定命中。
+
+验证：CI 产物替换 `%LOCALAPPDATA%\doubao-acp\bin\doubao-acp-shim.exe`
+（sha256 39b37a77…），新建 kimi 会话长任务应正常流式输出且 shim.log
+不再新增 mode reply 行。
